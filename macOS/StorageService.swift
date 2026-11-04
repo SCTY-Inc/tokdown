@@ -8,19 +8,60 @@ enum FileCleanupResult: Equatable, Sendable {
 
 final class StorageService {
     private let fileManager: FileManager
-    private let temporaryDirectory: URL
+    private let sessionsDirectory: URL
 
-    init(fileManager: FileManager = .default, temporaryDirectory: URL = FileManager.default.temporaryDirectory) {
+    /// Application Support, not `$TMPDIR`: in-progress audio has to outlive a restart.
+    static let defaultSessionsDirectory = URL.applicationSupportDirectory
+        .appendingPathComponent("TokDown", isDirectory: true)
+        .appendingPathComponent("Sessions", isDirectory: true)
+
+    init(fileManager: FileManager = .default, sessionsDirectory: URL = StorageService.defaultSessionsDirectory) {
         self.fileManager = fileManager
-        self.temporaryDirectory = temporaryDirectory
+        self.sessionsDirectory = sessionsDirectory
     }
 
-    func temporaryAudioURL(startTime: Date) throws -> URL {
-        let folder = temporaryAudioFolder
-        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+    func createSession(_ session: RecordingSession) throws -> SessionFiles {
+        let files = SessionFiles(
+            folder: sessionsDirectory.appendingPathComponent(
+                "\(Self.datePrefix(for: session.startTime))_\(UUID().uuidString)",
+                isDirectory: true
+            )
+        )
+        try fileManager.createDirectory(at: files.folder, withIntermediateDirectories: true)
+        excludeSessionsFromBackup()
+        try saveSession(session, in: files)
+        return files
+    }
 
-        let baseName = "\(datePrefix(for: startTime))_\(UUID().uuidString)"
-        return folder.appendingPathComponent("\(baseName).m4a")
+    func saveSession(_ session: RecordingSession, in files: SessionFiles) throws {
+        try JSONEncoder().encode(session).write(to: files.manifest, options: .atomic)
+    }
+
+    /// Sessions that never reached a transcript, oldest first. Folders without a readable
+    /// manifest are left in place: this code path never deletes audio it cannot identify.
+    func interruptedSessions() -> [(session: RecordingSession, files: SessionFiles)] {
+        let folders = (try? fileManager.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: nil)) ?? []
+        return folders
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { folder in
+                let files = SessionFiles(folder: folder)
+                guard let data = try? Data(contentsOf: files.manifest),
+                      let session = try? JSONDecoder().decode(RecordingSession.self, from: data)
+                else { return nil }
+                return (session, files)
+            }
+    }
+
+    /// Last write to any capture track: the closest record of when an interrupted session ended.
+    func lastAudioWrite(in files: SessionFiles) -> Date? {
+        [files.primaryAudio, files.microphoneAudio]
+            .compactMap { try? fileManager.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
+            .max()
+    }
+
+    @discardableResult
+    func deleteSession(_ files: SessionFiles) -> FileCleanupResult {
+        deleteFile(files.folder)
     }
 
     func transcriptURL(folderBase: URL, title: String, startTime: Date) throws -> URL {
@@ -34,7 +75,7 @@ final class StorageService {
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    /// Moves a temporary recording into the save folder so it survives a failed/empty
+    /// Moves session audio into the save folder so it survives a failed/empty
     /// transcript and can be re-transcribed or listened back. The audio is ground truth;
     /// the transcript is the disposable, re-derivable artifact. Returns the kept URL, or
     /// nil if the move failed.
@@ -62,13 +103,6 @@ final class StorageService {
         }
     }
 
-    func cleanupTemporaryAudioFiles() {
-        guard let contents = try? fileManager.contentsOfDirectory(at: temporaryAudioFolder, includingPropertiesForKeys: nil) else { return }
-        for url in contents where url.pathExtension == "m4a" {
-            deleteFile(url)
-        }
-    }
-
     @discardableResult
     func deleteFile(_ url: URL) -> FileCleanupResult {
         do {
@@ -87,14 +121,16 @@ final class StorageService {
         NSWorkspace.shared.open(url)
     }
 
-    private var temporaryAudioFolder: URL {
-        temporaryDirectory
-            .appendingPathComponent("TokDown", isDirectory: true)
-            .appendingPathComponent("Sessions", isDirectory: true)
+    /// Raw audio is deleted after a good transcript, so it must not persist in a backup.
+    private func excludeSessionsFromBackup() {
+        var folder = sessionsDirectory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
     }
 
     private func nextAvailableBaseName(folderBase: URL, title: String, startTime: Date, extensions: [String]) -> String {
-        let root = makeBaseName(title: title, startTime: startTime)
+        let root = Self.baseName(title: title, startTime: startTime)
 
         if isAvailable(baseName: root, folderBase: folderBase, extensions: extensions) {
             return root
@@ -117,18 +153,19 @@ final class StorageService {
         }
     }
 
-    private func makeBaseName(title: String, startTime: Date) -> String {
+    /// Date-first file name shared by transcripts and retained audio.
+    static func baseName(title: String, startTime: Date) -> String {
         "\(datePrefix(for: startTime))_\(sanitize(title))"
     }
 
-    private func datePrefix(for date: Date) -> String {
+    private static func datePrefix(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm"
         return formatter.string(from: date)
     }
 
-    private func sanitize(_ text: String) -> String {
+    private static func sanitize(_ text: String) -> String {
         let invalid = CharacterSet(charactersIn: "/\\:<>*?\"|,\n")
         let sanitized = text
             .trimmingCharacters(in: .whitespacesAndNewlines)

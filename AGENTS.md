@@ -6,7 +6,8 @@ One repo, two apps:
 
 Product constraints (macOS):
 - local transcription only; no cloud, no API keys, no third-party dependencies
-- raw audio stays in TokDown-owned temporary storage and is permanently deleted (not moved to Trash) after a usable transcript; it is kept in the save folder only when transcription returns nothing usable
+- raw audio stays in TokDown-owned session storage and is permanently deleted (not moved to Trash) after a usable transcript; it is kept in the save folder only when transcription returns nothing usable
+- a recording is never lost to process death: audio stays on disk until a transcript exists, and interrupted sessions finish on next launch
 - output is plain markdown in a user-selected folder
 - three states: `idle -> recording -> transcribing -> idle`
 - menu bar only (`LSUIElement`), via `MenuBarExtra` with `.menu` style
@@ -26,7 +27,8 @@ macOS/
   AudioMixingService.swift    local system + mic mix before transcription
   TranscriptionService.swift  SpeechTranscriber / SpeechAnalyzer pipeline
   TranscriptFormatter.swift   front matter, title inference, markdown
-  StorageService.swift        transcript paths, temporary audio cleanup
+  RecordingSession.swift      session manifest, session folder layout, capture format
+  StorageService.swift        transcript paths, session folders
   CalendarService.swift       EventKit meetings and access states
   SettingsStore.swift         preferences
   AppModels.swift             data types
@@ -68,7 +70,14 @@ Audio capture:
 - The IO-proc block must be `@convention(block) @Sendable`. It runs on a Core Audio RT thread; `TapWriter` (`@unchecked Sendable`) serializes `AVAudioFile` writes and peak metering with an `NSLock`. Reference: insidegui/AudioCap.
 - `SystemAudioService.stopCapture()` is `async throws`: `.noAudioCaptured` when zero frames were written, `.tapCreationFailed` / `.aggregateCreationFailed` / `.writeFailed` on Core Audio errors.
 - `MenuBarCoordinator` warns if system audio stays silent past `silenceGraceSeconds` (8).
-- Meeting Audio records system and mic tracks in parallel; `AudioMixingService` mixes them into one temporary `.m4a` for transcription. If system capture fails, the mic track is transcribed with an incomplete-capture warning.
+- Meeting Audio records system and mic tracks in parallel; `AudioMixingService` mixes them into one `.m4a` for transcription. If system capture fails, the mic track is transcribed with an incomplete-capture warning.
+- Capture format is 16-bit PCM in CAF (`CaptureAudioFormat`), about 1 GB per hour of Meeting Audio. Verified with `SIGKILL` 2026-11-04: AAC in `.m4a` or `.caf` is unreadable when the writer dies, because the required index is written on close. ADTS `.aac` survives but `AVURLAsset` misreports duration (46s for 30s), which breaks mixing. `InterruptedCaptureTests` guards this.
+
+Session recovery:
+- A restart killed a 49-minute recording on 2026-11-04: audio lived in `$TMPDIR` as `.m4a`, and `loadMeetings()` deleted leftovers. Do not reintroduce a sweep over session folders or tie deletion to a refresh path.
+- `createSession` writes `session.json` before capture starts. Finishing a session deletes its folder, so a surviving folder means an unfinished recording. All process death takes this one path; there is deliberately no `applicationShouldTerminate` handler.
+- `recoverInterruptedSessions()` runs once at launch and holds `state` at `.transcribing`, so Record is unavailable until it completes. After `maxRecoveryAttempts` (2) a session's audio moves to the save folder instead of crash-looping.
+- Source tracks stay until the transcript is written, and `mixed.m4a` is always rebuilt on recovery, so a partial export is harmless.
 
 Transcription:
 - SpeechTranscriber needs no speech-recognition authorization (verified 2026-09-30). Do not reintroduce `SFSpeechRecognizer.requestAuthorization` or `NSSpeechRecognitionUsageDescription`. Only model asset availability is preflighted before recording.
@@ -76,7 +85,7 @@ Transcription:
 - `transcribe()` timeout is `max(300, duration×2 + 60)` seconds (1800 when duration is unreadable), raced in a `withThrowingTaskGroup`; throws `TranscriptionError.timeout`.
 
 Storage, calendar, settings:
-- `StorageService` records under a TokDown temporary session folder and writes only `.md` to the selected folder. `loadMeetings()` calls `cleanupTemporaryAudioFiles()`, which deletes only `.m4a` files in TokDown temporary storage.
+- `StorageService` records under `~/Library/Application Support/TokDown/Sessions/<date>_<uuid>/` (excluded from backup) and writes only `.md` to the selected folder.
 - Filenames: `YYYY-MM-DD_HH-mm_Title[-2].md`, date-first, collision-safe. `latestTranscriptURL` backs "Open Latest Transcript".
 - Calendar needs full access; `.writeOnly` is upgrade-required, not success. `EKEventStore.changedNotification` refreshes meetings only when idle.
 - `SettingsStore.init(defaults:)` takes a `UserDefaults` suite; tests use `UserDefaults(suiteName: UUID().uuidString)`.
@@ -88,7 +97,8 @@ A change is done when `swift test` passes, `build-app.sh debug` produces the app
 - recording starts and stops; transcript lands in the chosen folder with a meaningful date-first name
 - Meeting Audio captures a remote voice (system output) and a local voice (mic), including with headphones
 - selected meetings add calendar front matter
-- temporary audio is permanently deleted; the transcript folder holds markdown only
+- session audio is permanently deleted; the transcript folder holds markdown only
+- killing the app mid-recording (`pkill -9 -x TokDown`) and relaunching produces a transcript
 - silent system-audio capture fails loudly instead of writing `(No transcript)`
 - settings persist across relaunch
 

@@ -1,13 +1,13 @@
 import Foundation
 import AppKit
 import EventKit
+import OSLog
 
 @MainActor
 @Observable
 final class MenuBarCoordinator {
     private(set) var state: RecordingState = .idle
     private(set) var elapsedSeconds: Int = 0
-    private(set) var activeTitle: String?
     private(set) var upcomingMeetings: [UpcomingMeeting] = []
     private(set) var latestTranscriptURL: URL?
     var statusMessage: String?
@@ -26,14 +26,18 @@ final class MenuBarCoordinator {
     private let storageService = StorageService()
     private let transcriptFormatter = TranscriptFormatter()
 
-    private var startTime: Date?
-    private var currentMeeting: UpcomingMeeting?
-    private var currentAudioSource: AudioSource?
-    private var pendingPrimaryAudioURL: URL?
-    private var pendingMeetingMicrophoneURL: URL?
+    private var activeSession: RecordingSession?
+    private var activeFiles: SessionFiles?
     private var timerTask: Task<Void, Never>?
     private var isHandlingRecordingAction = false
     @ObservationIgnored private var calendarChangeObserver: NSObjectProtocol?
+
+    private static let log = Logger(subsystem: "com.scty.tokdown", category: "Recording")
+    /// One failed attempt can be a fluke. A second means the session may be what is killing
+    /// the app, so its audio goes to the save folder rather than crash-looping every launch.
+    private static let maxRecoveryAttempts = 2
+
+    var activeTitle: String? { activeSession?.title }
 
     var menuTitle: String {
         state == .recording ? formattedElapsed : ""
@@ -62,7 +66,6 @@ final class MenuBarCoordinator {
     // MARK: - Meetings
 
     func loadMeetings() async {
-        storageService.cleanupTemporaryAudioFiles()
         let result = await calendarService.upcomingMeetings(limit: 3)
         upcomingMeetings = result.meetings
         let updatedStatusMessage = Self.meetingsStatusMessage(
@@ -108,223 +111,177 @@ final class MenuBarCoordinator {
             return
         }
 
-        var pendingAudioURL: URL?
+        let session = RecordingSession(
+            startTime: Date(),
+            title: label,
+            audioSource: sessionAudioSource,
+            meeting: meeting
+        )
+        var createdFiles: SessionFiles?
         do {
-            let now = Date()
-            let audioURL = try storageService.temporaryAudioURL(startTime: now)
-            pendingAudioURL = audioURL
+            let files = try storageService.createSession(session)
+            createdFiles = files
 
             if useSystemAudio {
-                try await systemAudioService.startCapture(to: audioURL)
+                try await systemAudioService.startCapture(to: files.primaryAudio)
                 do {
-                    let microphoneURL = try storageService.temporaryAudioURL(startTime: now)
-                    try meetingMicrophoneRecorder.startRecording(to: microphoneURL)
-                    pendingMeetingMicrophoneURL = microphoneURL
+                    try meetingMicrophoneRecorder.startRecording(to: files.microphoneAudio)
                 } catch {
-                    _ = try? await systemAudioService.stopCapture()
+                    try? await systemAudioService.stopCapture()
                     throw error
                 }
             } else {
-                try recordingService.startRecording(to: audioURL)
+                try recordingService.startRecording(to: files.primaryAudio)
             }
 
-            pendingPrimaryAudioURL = audioURL
-            startTime = Date()
-            activeTitle = label
-            currentMeeting = meeting
-            currentAudioSource = sessionAudioSource
+            activeSession = session
+            activeFiles = files
             captureWarning = nil
             state = .recording
             elapsedSeconds = 0
             startElapsedTimer()
+            Self.log.notice("Recording started: \(sessionAudioSource.rawValue, privacy: .public)")
         } catch {
-            if pendingMeetingMicrophoneURL != nil,
-               let microphoneURL = meetingMicrophoneRecorder.stopRecording() {
-                storageService.deleteFile(microphoneURL)
-            }
-            pendingMeetingMicrophoneURL = nil
-            if let pendingAudioURL {
-                storageService.deleteFile(pendingAudioURL)
-            }
-            currentMeeting = nil
+            if let createdFiles { storageService.deleteSession(createdFiles) }
             setStatusMessage("Failed: \(error.localizedDescription)")
         }
     }
 
     func stopRecording() async {
-        guard state == .recording, !isHandlingRecordingAction else { return }
+        guard state == .recording, !isHandlingRecordingAction,
+              let session = activeSession, let files = activeFiles else { return }
         isHandlingRecordingAction = true
         defer { isHandlingRecordingAction = false }
         stopElapsedTimer()
         captureWarning = nil
 
-        let microphoneURL = pendingMeetingMicrophoneURL != nil
-            ? meetingMicrophoneRecorder.stopRecording()
-            : nil
-        pendingMeetingMicrophoneURL = nil
-        let sessionPrimaryAudioURL = pendingPrimaryAudioURL
-        pendingPrimaryAudioURL = nil
-
-        var effectiveAudioSource = Self.recordingSessionAudioSource(
-            activeSessionAudioSource: currentAudioSource,
-            settingsAudioSource: settingsStore.settings.audioSource
-        )
-        var captureCompletionMessage: String?
-        let primaryAudioURL: URL?
-        if systemAudioService.isRecording {
+        var systemCaptureError: Error?
+        if session.audioSource == .systemAudio {
+            meetingMicrophoneRecorder.stopRecording()
             do {
-                primaryAudioURL = try await systemAudioService.stopCapture()
+                try await systemAudioService.stopCapture()
             } catch {
-                let retainedSystemAudio = retainMeetingAudioFiles(
-                    systemAudioURL: sessionPrimaryAudioURL,
-                    microphoneURL: nil
-                )
-                let recoverySuffix = retainedSystemAudio.isEmpty
-                    ? ""
-                    : " Kept the partial system recording for recovery."
-                if let microphoneURL {
-                    primaryAudioURL = microphoneURL
-                    effectiveAudioSource = .microphone
-                    captureCompletionMessage = "System audio failed; transcript contains microphone audio only: \(error.localizedDescription)\(recoverySuffix)"
-                } else {
-                    setStatusMessage("Meeting recording failed: \(error.localizedDescription)\(recoverySuffix)")
-                    resetSessionState()
-                    await loadMeetings()
-                    return
-                }
+                systemCaptureError = error
             }
         } else {
-            primaryAudioURL = recordingService.stopRecording()
+            recordingService.stopRecording()
         }
 
-        guard let primaryAudioURL else {
-            let retained = retainMeetingAudioFiles(systemAudioURL: nil, microphoneURL: microphoneURL)
-            let suffix = retained.isEmpty ? "" : " Kept the microphone recording for recovery."
-            setStatusMessage("No primary audio file.\(suffix)")
-            resetSessionState()
-            return
-        }
+        await finish(session, files: files, endTime: Date(), systemCaptureError: systemCaptureError)
+        await loadMeetings()
+    }
 
-        var audioURL = primaryAudioURL
-        var componentCleanupFailure: String?
+    /// Finishes sessions an earlier run left behind. The capture format stays readable after
+    /// any kind of process death, so restart, crash, and power loss all recover the same way.
+    func recoverInterruptedSessions() async {
+        guard state == .idle, !isHandlingRecordingAction else { return }
+        isHandlingRecordingAction = true
+        defer { isHandlingRecordingAction = false }
 
-        if effectiveAudioSource == .systemAudio {
-            guard let microphoneURL else {
-                let retained = retainMeetingAudioFiles(systemAudioURL: primaryAudioURL, microphoneURL: nil)
-                let suffix = retained.isEmpty ? "" : " Kept the system recording for recovery."
-                setStatusMessage("Meeting recording incomplete: no microphone audio was captured.\(suffix)")
-                resetSessionState()
-                await loadMeetings()
-                return
+        for (interrupted, files) in storageService.interruptedSessions() {
+            var session = interrupted
+            Self.log.notice("Recovering interrupted session, attempt \(session.recoveryAttempts + 1)")
+
+            guard session.recoveryAttempts < Self.maxRecoveryAttempts else {
+                let kept = retainSourceAudio(of: session, files: files)
+                setStatusMessage("Could not recover \(session.title).\(Self.retainedAudioSuffix(kept))")
+                continue
             }
 
-            var mixedAudioURL: URL?
-            do {
-                setStatusMessage("Combining meeting audio...", isError: false)
-                let outputURL = try storageService.temporaryAudioURL(startTime: startTime ?? Date())
-                mixedAudioURL = outputURL
-                audioURL = try await audioMixingService.mix(
-                    systemAudioURL: primaryAudioURL,
-                    microphoneURL: microphoneURL,
-                    outputURL: outputURL
-                )
-
-                let cleanupResults = [primaryAudioURL, microphoneURL].map(storageService.deleteFile)
-                let failures = cleanupResults.compactMap { result -> String? in
-                    guard case .failed(let message) = result else { return nil }
-                    return message
-                }
-                if !failures.isEmpty {
-                    componentCleanupFailure = failures.joined(separator: "; ")
-                }
-            } catch {
-                if let mixedAudioURL { storageService.deleteFile(mixedAudioURL) }
-                let retained = retainMeetingAudioFiles(
-                    systemAudioURL: primaryAudioURL,
-                    microphoneURL: microphoneURL
-                )
-                let suffix = retained.isEmpty
-                    ? ""
-                    : " Kept both source recordings for recovery."
-                setStatusMessage("Could not combine meeting audio: \(error.localizedDescription)\(suffix)")
-                resetSessionState()
-                await loadMeetings()
-                return
+            session.recoveryAttempts += 1
+            try? storageService.saveSession(session, in: files)
+            setStatusMessage("Recovering interrupted recording: \(session.title)", isError: false)
+            await finish(
+                session,
+                files: files,
+                endTime: storageService.lastAudioWrite(in: files) ?? session.startTime
+            )
+            if statusMessage == nil {
+                setStatusMessage("Recovered interrupted recording: \(session.title)", isError: false)
             }
         }
 
-        let recordingEndTime = Date()
+        await loadMeetings()
+    }
+
+    // MARK: - Finishing a session
+
+    private struct TranscriptionInput {
+        let audioURL: URL
+        let audioSource: AudioSource
+        let warning: String?
+    }
+
+    /// Takes a stopped session from raw tracks to a saved transcript. Every track stays on
+    /// disk until the transcript exists, so dying at any point here is recoverable.
+    private func finish(
+        _ session: RecordingSession,
+        files: SessionFiles,
+        endTime: Date,
+        systemCaptureError: Error? = nil
+    ) async {
         state = .transcribing
+        defer { resetSessionState() }
 
-        if await transcriptionService.modelNeedsDownload() {
-            setStatusMessage("Preparing local speech model...", isError: false)
-        }
+        guard let input = await prepareTranscriptionInput(
+            session,
+            files: files,
+            systemCaptureError: systemCaptureError
+        ) else { return }
 
         var lines: [TranscriptLine] = []
         var fullText = ""
         var transcriptionSucceeded = false
 
         do {
-            let result = try await transcriptionService.transcribe(audioURL: audioURL)
+            let result = try await transcriptionService.transcribe(audioURL: input.audioURL)
             fullText = result.fullText
             lines = result.lines
             transcriptionSucceeded = true
-            let cleanupMessage = componentCleanupFailure.map {
-                "Combined meeting audio, but failed to delete source audio: \($0)"
-            }
-            setStatusMessage(cleanupMessage ?? captureCompletionMessage)
+            setStatusMessage(input.warning)
         } catch {
             setStatusMessage("Transcription: \(error.localizedDescription)")
             fullText = TranscriptFormatter.failedPlaceholder
         }
 
-        let usedAudioURL = audioURL
-
-        // Save transcript.
         var didWriteTranscript = false
         var transcriptURL: URL?
-        if let recordingStartTime = startTime {
-            let document = transcriptFormatter.makeDocument(
-                fallbackTitle: activeTitle,
-                startTime: recordingStartTime,
-                endTime: recordingEndTime,
-                audioSource: effectiveAudioSource,
-                meeting: currentMeeting,
-                fullText: fullText,
-                lines: lines
+        let document = transcriptFormatter.makeDocument(
+            fallbackTitle: session.title,
+            startTime: session.startTime,
+            endTime: endTime,
+            audioSource: input.audioSource,
+            meeting: session.meeting,
+            fullText: fullText,
+            lines: lines
+        )
+        do {
+            let url = try storageService.transcriptURL(
+                folderBase: settingsStore.saveFolderURL,
+                title: document.title,
+                startTime: session.startTime
             )
-            do {
-                let url = try storageService.transcriptURL(
-                    folderBase: settingsStore.saveFolderURL,
-                    title: document.title,
-                    startTime: recordingStartTime
-                )
-                try storageService.writeTranscript(document.markdown, to: url)
-                didWriteTranscript = true
-                transcriptURL = url
-                latestTranscriptURL = url
-            } catch {
-                setStatusMessage("Save failed: \(error.localizedDescription)")
-            }
-        } else {
-            setStatusMessage("Save failed: missing recording start time.")
+            try storageService.writeTranscript(document.markdown, to: url)
+            didWriteTranscript = true
+            transcriptURL = url
+            latestTranscriptURL = url
+        } catch {
+            setStatusMessage("Save failed: \(error.localizedDescription)")
         }
 
         // Keep the audio when there is no usable transcript; otherwise delete it.
-        if transcriptionSucceeded && !TranscriptFormatter.isPlaceholder(fullText) {
-            let cleanupResult = storageService.deleteFile(usedAudioURL)
-            let message = Self.finalStatusMessage(
+        if didWriteTranscript && transcriptionSucceeded && !TranscriptFormatter.isPlaceholder(fullText) {
+            let cleanupResult = storageService.deleteSession(files)
+            let message = Self.cleanupStatusMessage(
                 currentStatusMessage: statusMessage,
-                didWriteTranscript: didWriteTranscript,
-                cleanupResult: cleanupResult,
-                transcriptionSucceeded: transcriptionSucceeded
+                cleanupResult: cleanupResult
             )
             if message != statusMessage { setStatusMessage(message) }
         } else {
             let baseName = transcriptURL?.deletingPathExtension().lastPathComponent
-                ?? Self.fallbackAudioBaseName(startTime: startTime, title: activeTitle)
+                ?? StorageService.baseName(title: session.title, startTime: session.startTime)
             let retained = storageService.retainAudio(
-                usedAudioURL,
+                input.audioURL,
                 baseName: baseName,
                 in: settingsStore.saveFolderURL
             )
@@ -332,33 +289,91 @@ final class MenuBarCoordinator {
                 Self.retentionStatusMessage(didWriteTranscript: didWriteTranscript, retainedAudioURL: retained),
                 isError: retained == nil
             )
+            if retained != nil { storageService.deleteSession(files) }
         }
 
-        resetSessionState()
-
-        // Refresh meetings after recording
-        await loadMeetings()
+        Self.log.notice("Session finished: transcript=\(didWriteTranscript), usable=\(transcriptionSucceeded)")
     }
 
-    private func retainMeetingAudioFiles(systemAudioURL: URL?, microphoneURL: URL?) -> [URL] {
-        let baseName = Self.fallbackAudioBaseName(startTime: startTime, title: activeTitle)
-        return [
-            systemAudioURL.flatMap {
-                storageService.retainAudio($0, baseName: "\(baseName)-system", in: settingsStore.saveFolderURL)
-            },
-            microphoneURL.flatMap {
-                storageService.retainAudio($0, baseName: "\(baseName)-microphone", in: settingsStore.saveFolderURL)
+    /// Picks the audio to transcribe from whichever tracks are usable. Returns nil when the
+    /// session cannot produce a transcript, after reporting why and keeping what exists.
+    private func prepareTranscriptionInput(
+        _ session: RecordingSession,
+        files: SessionFiles,
+        systemCaptureError: Error?
+    ) async -> TranscriptionInput? {
+        guard session.audioSource == .systemAudio else {
+            guard files.hasAudio(at: files.primaryAudio) else {
+                setStatusMessage("No audio was captured.")
+                storageService.deleteSession(files)
+                return nil
             }
-        ].compactMap { $0 }
+            return TranscriptionInput(audioURL: files.primaryAudio, audioSource: .microphone, warning: nil)
+        }
+
+        let systemUsable = systemCaptureError == nil && files.hasAudio(at: files.primaryAudio)
+        let microphoneUsable = files.hasAudio(at: files.microphoneAudio)
+        let systemFailure = (systemCaptureError ?? SystemAudioError.noAudioCaptured).localizedDescription
+
+        switch (systemUsable, microphoneUsable) {
+        case (true, true):
+            do {
+                setStatusMessage("Combining meeting audio...", isError: false)
+                // A run that died mid-export leaves a partial file the exporter refuses to replace.
+                storageService.deleteFile(files.mixedAudio)
+                let mixed = try await audioMixingService.mix(
+                    systemAudioURL: files.primaryAudio,
+                    microphoneURL: files.microphoneAudio,
+                    outputURL: files.mixedAudio
+                )
+                return TranscriptionInput(audioURL: mixed, audioSource: .systemAudio, warning: nil)
+            } catch {
+                let kept = retainSourceAudio(of: session, files: files)
+                setStatusMessage("Could not combine meeting audio: \(error.localizedDescription)\(Self.retainedAudioSuffix(kept))")
+                return nil
+            }
+
+        case (false, true):
+            let baseName = StorageService.baseName(title: session.title, startTime: session.startTime)
+            let kept = files.hasAudio(at: files.primaryAudio)
+                ? storageService.retainAudio(files.primaryAudio, baseName: "\(baseName)-system", in: settingsStore.saveFolderURL)
+                : nil
+            return TranscriptionInput(
+                audioURL: files.microphoneAudio,
+                audioSource: .microphone,
+                warning: "System audio failed; transcript contains microphone audio only: \(systemFailure)\(Self.retainedAudioSuffix(kept.map { [$0] } ?? []))"
+            )
+
+        case (true, false):
+            let kept = retainSourceAudio(of: session, files: files)
+            setStatusMessage("Meeting recording incomplete: no microphone audio was captured.\(Self.retainedAudioSuffix(kept))")
+            return nil
+
+        case (false, false):
+            let kept = retainSourceAudio(of: session, files: files)
+            setStatusMessage("Meeting recording failed: \(systemFailure)\(Self.retainedAudioSuffix(kept))")
+            return nil
+        }
+    }
+
+    /// Moves a session's raw tracks to the save folder, then removes the session unless a
+    /// track failed to move: that audio stays put for the next launch.
+    private func retainSourceAudio(of session: RecordingSession, files: SessionFiles) -> [URL] {
+        let baseName = StorageService.baseName(title: session.title, startTime: session.startTime)
+        let tracks = session.audioSource == .systemAudio
+            ? [(files.primaryAudio, "\(baseName)-system"), (files.microphoneAudio, "\(baseName)-microphone")]
+            : [(files.primaryAudio, "\(baseName)-microphone")]
+        let audible = tracks.filter { files.hasAudio(at: $0.0) }
+        let kept = audible.compactMap { url, name in
+            storageService.retainAudio(url, baseName: name, in: settingsStore.saveFolderURL)
+        }
+        if kept.count == audible.count { storageService.deleteSession(files) }
+        return kept
     }
 
     private func resetSessionState() {
-        startTime = nil
-        activeTitle = nil
-        currentMeeting = nil
-        currentAudioSource = nil
-        pendingPrimaryAudioURL = nil
-        pendingMeetingMicrophoneURL = nil
+        activeSession = nil
+        activeFiles = nil
         state = .idle
     }
 
@@ -383,10 +398,10 @@ final class MenuBarCoordinator {
         timerTask = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard let start = startTime, state == .recording else { break }
-                elapsedSeconds = Int(Date().timeIntervalSince(start))
+                guard let session = activeSession, state == .recording else { break }
+                elapsedSeconds = Int(Date().timeIntervalSince(session.startTime))
 
-                if currentAudioSource == .systemAudio {
+                if session.audioSource == .systemAudio {
                     captureWarning = Self.silenceWarningMessage(
                         elapsedSeconds: elapsedSeconds,
                         hasAudibleSignal: systemAudioService.hasCapturedAudibleSignal()

@@ -47,7 +47,7 @@ struct AppSettings: Codable, Sendable {
     }
 }
 
-struct MeetingPerson: Hashable {
+struct MeetingPerson: Hashable, Codable {
     let name: String?
     let email: String?
 
@@ -83,7 +83,7 @@ struct MeetingPerson: Hashable {
     }
 }
 
-struct UpcomingMeeting: Identifiable, Hashable {
+struct UpcomingMeeting: Identifiable, Hashable, Codable {
     let id: String
     let title: String
     let startDate: Date

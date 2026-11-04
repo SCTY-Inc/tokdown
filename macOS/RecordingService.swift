@@ -22,30 +22,22 @@ final class RecordingService {
     }
 
     func startRecording(to url: URL) throws {
-        _ = stopRecording()
+        stopRecording()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 44_100,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            AVEncoderBitRateKey: 64_000
-        ]
-
-        recorder = try AVAudioRecorder(url: url, settings: settings)
+        recorder = try AVAudioRecorder(
+            url: url,
+            settings: CaptureAudioFormat.settings(sampleRate: 44_100, channels: 1)
+        )
         recorder?.prepareToRecord()
         guard recorder?.record() == true else {
             throw RecordingError.couldNotStart
         }
     }
 
-    func stopRecording() -> URL? {
-        guard let recorder else { return nil }
-        recorder.stop()
-        let url = recorder.url
-        self.recorder = nil
-        return url
+    func stopRecording() {
+        recorder?.stop()
+        recorder = nil
     }
 }
 

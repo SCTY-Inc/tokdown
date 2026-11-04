@@ -22,7 +22,8 @@ Most transcription tools trap your notes in another app or SaaS dashboard. TokDo
 
 - Record both sides of meetings and calls, with or without headphones
 - Get timestamped markdown with YAML front matter (calendar metadata, attendees, links)
-- No audio kept after a good transcript — temporary capture audio is deleted permanently; it is kept only when transcription fails, so nothing is silently lost
+- No audio kept after a good transcript — capture audio is deleted permanently; it is kept only when transcription fails, so nothing is silently lost
+- Survives interruptions — if a restart, crash, or power loss cuts off a recording, TokDown transcribes what it captured the next time it launches
 - No dependencies, no accounts, no API keys in the macOS app
 - Plain Swift using Apple frameworks; transcription runs on-device, and macOS downloads the speech model on first use
 
@@ -35,7 +36,8 @@ Most transcription tools trap your notes in another app or SaaS dashboard. TokDo
 5. TokDown combines the two meeting tracks locally, transcribes them, and saves a `.md` file — typically in under a minute
 6. If either meeting track fails, TokDown reports the incomplete capture instead of silently presenting it as a complete meeting
 7. The latest transcript can be opened directly from the menu bar
-8. On a successful transcript all temporary audio is deleted permanently; if transcription or audio preparation fails, recoverable audio is **kept** in the save folder
+8. On a successful transcript all capture audio is deleted permanently; if transcription or audio preparation fails, recoverable audio is **kept** in the save folder
+9. If a recording is interrupted, TokDown finishes it on next launch, keeping any calendar details. Record is unavailable until recovery completes
 
 Transcripts are saved to `~/Documents/Transcripts/` by default:
 
@@ -46,7 +48,7 @@ Transcripts are saved to `~/Documents/Transcripts/` by default:
 
 Meeting recordings use the calendar event title. Manual recordings infer a title from the transcript text. If two recordings share the same title within the same minute, TokDown appends `-2`, `-3`, and so on instead of overwriting the earlier file.
 
-Raw audio is recorded to a TokDown-owned temporary session folder. Meeting Audio captures system output and microphone into separate temporary tracks, combines them locally into one transcription input, and permanently deletes the source tracks. The combined audio is also deleted after successful transcription. If transcription or mixing returns nothing usable, recoverable audio is moved into the save folder so the meeting is not silently lost. The selected transcript folder otherwise receives markdown files only.
+Raw audio is recorded to a TokDown-owned session folder in `~/Library/Application Support/TokDown/Sessions`, excluded from Time Machine. Tracks are uncompressed while recording so they stay readable if TokDown is cut off, which uses about 1 GB per hour of Meeting Audio until the session finishes. Meeting Audio captures system output and microphone into separate tracks and combines them locally into one transcription input. After a successful transcript the whole session is permanently deleted. If transcription or mixing returns nothing usable, recoverable audio is moved into the save folder so the meeting is not silently lost. The selected transcript folder otherwise receives markdown files only.
 
 After a successful save, the menu bar shows **Open Latest Transcript** so the newest markdown file is one click away without changing the app's folder-first workflow.
 

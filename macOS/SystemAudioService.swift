@@ -76,18 +76,15 @@ final class SystemAudioService: NSObject {
             throw SystemAudioError.aggregateCreationFailed(aggregateStatus)
         }
 
-        // 4. Open the output file in the tap's processing format (AAC .m4a output).
+        // 4. Open the output file in the tap's processing format.
         let file: AVAudioFile
         do {
-            let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: tapFormat.sampleRate,
-                AVNumberOfChannelsKey: tapFormat.channelCount,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
-            ]
             file = try AVAudioFile(
                 forWriting: url,
-                settings: settings,
+                settings: CaptureAudioFormat.settings(
+                    sampleRate: tapFormat.sampleRate,
+                    channels: tapFormat.channelCount
+                ),
                 commonFormat: .pcmFormatFloat32,
                 interleaved: tapFormat.isInterleaved
             )
@@ -141,8 +138,8 @@ final class SystemAudioService: NSObject {
         Self.log.info("System audio capture started: \(tapFormat.sampleRate, format: .fixed(precision: 0))Hz, \(tapFormat.channelCount)ch, interleaved=\(tapFormat.isInterleaved)")
     }
 
-    func stopCapture() async throws -> URL? {
-        guard isRecording else { return nil }
+    func stopCapture() async throws {
+        guard isRecording else { return }
 
         if aggregateID != 0, let ioProcID {
             AudioDeviceStop(aggregateID, ioProcID)
@@ -175,8 +172,6 @@ final class SystemAudioService: NSObject {
             if let url { Self.removePartialCaptureFile(at: url) }
             throw SystemAudioError.noAudioCaptured
         }
-
-        return url
     }
 
     /// Whether any audible (above-noise-floor) signal has been captured so far.
@@ -299,9 +294,13 @@ private final class TapWriter: @unchecked Sendable {
         return (heardAudio, frames, writeError)
     }
 
-    /// Returns the final snapshot; the file flushes when it deinits after this call.
+    /// Closes the file so it is complete before the caller reads it. The IO proc must
+    /// already be stopped; a later write would fail.
     func finish() -> (heardAudio: Bool, frames: Int64, writeError: Error?) {
-        snapshot()
+        lock.lock()
+        file.close()
+        lock.unlock()
+        return snapshot()
     }
 }
 

@@ -56,69 +56,17 @@ final class MenuBarCoordinatorTests: XCTestCase {
         )
     }
 
-    func testFinalStatusMessagePrioritizesCleanupFailure() {
+    func testCleanupStatusMessageReportsFailureAfterSavedTranscript() {
         XCTAssertEqual(
-            MenuBarCoordinator.finalStatusMessage(
-                currentStatusMessage: nil,
-                didWriteTranscript: true,
-                cleanupResult: .failed("busy"),
-                transcriptionSucceeded: true
-            ),
-            "Saved transcript, but failed to delete temporary audio: busy"
-        )
-
-        XCTAssertEqual(
-            MenuBarCoordinator.finalStatusMessage(
-                currentStatusMessage: "Save failed: disk full",
-                didWriteTranscript: false,
-                cleanupResult: .failed("missing file"),
-                transcriptionSucceeded: false
-            ),
-            "Cleanup failed: missing file"
+            MenuBarCoordinator.cleanupStatusMessage(currentStatusMessage: nil, cleanupResult: .failed("busy")),
+            "Saved transcript, but failed to delete session audio: busy"
         )
     }
 
-    func testFinalStatusMessageReportsDeletedAudioAfterTranscriptionFailure() {
+    func testCleanupStatusMessagePreservesExistingStatusWhenCleanupSucceeds() {
         XCTAssertEqual(
-            MenuBarCoordinator.finalStatusMessage(
-                currentStatusMessage: nil,
-                didWriteTranscript: false,
-                cleanupResult: .deleted,
-                transcriptionSucceeded: false
-            ),
-            "Transcription failed. Temporary audio was deleted."
-        )
-    }
-
-    func testFinalStatusMessagePreservesExistingStatusWhenCleanupSucceeds() {
-        XCTAssertEqual(
-            MenuBarCoordinator.finalStatusMessage(
-                currentStatusMessage: "Save failed: disk full",
-                didWriteTranscript: false,
-                cleanupResult: .deleted,
-                transcriptionSucceeded: true
-            ),
-            "Save failed: disk full"
-        )
-    }
-
-    func testRecordingSessionAudioSourcePrefersCapturedSessionValue() {
-        XCTAssertEqual(
-            MenuBarCoordinator.recordingSessionAudioSource(
-                activeSessionAudioSource: .systemAudio,
-                settingsAudioSource: .microphone
-            ),
-            .systemAudio
-        )
-    }
-
-    func testRecordingSessionAudioSourceFallsBackToCurrentSettingWhenNoSessionValueExists() {
-        XCTAssertEqual(
-            MenuBarCoordinator.recordingSessionAudioSource(
-                activeSessionAudioSource: nil,
-                settingsAudioSource: .microphone
-            ),
-            .microphone
+            MenuBarCoordinator.cleanupStatusMessage(currentStatusMessage: "System audio failed", cleanupResult: .deleted),
+            "System audio failed"
         )
     }
 
@@ -187,7 +135,10 @@ final class MenuBarCoordinatorTests: XCTestCase {
         components.minute = 50
         let date = Calendar(identifier: .gregorian).date(from: components)!
 
-        let base = MenuBarCoordinator.fallbackAudioBaseName(startTime: date, title: "A/B: Meeting")
+        let base = StorageService.baseName(title: "A/B: Meeting", startTime: date)
         XCTAssertEqual(base, "2026-05-30_14-50_A_B_ Meeting")
+
+        let long = StorageService.baseName(title: String(repeating: "x", count: 200), startTime: date)
+        XCTAssertEqual(long, "2026-05-30_14-50_" + String(repeating: "x", count: 60))
     }
 }

@@ -2,18 +2,114 @@ import XCTest
 @testable import TokDown
 
 final class StorageServiceTests: XCTestCase {
-    func testTemporaryAudioURLUsesAppOwnedTempFolder() throws {
+    func testCreateSessionStaysOutsideTranscriptFolderAndOutOfBackups() throws {
         let transcriptFolder = try makeTempFolder()
-        let tempFolder = try makeTempFolder()
-        let service = StorageService(temporaryDirectory: tempFolder)
-        let startTime = date("2026-03-13T14:00:00Z")
+        let sessions = try makeTempFolder()
+        let service = StorageService(sessionsDirectory: sessions)
 
-        let audioURL = try service.temporaryAudioURL(startTime: startTime)
+        let files = try service.createSession(session(startingAt: "2026-03-13T14:00:00Z"))
 
-        XCTAssertTrue(audioURL.path.hasPrefix(tempFolder.path))
-        XCTAssertFalse(audioURL.path.hasPrefix(transcriptFolder.path))
-        XCTAssertEqual(audioURL.pathExtension, "m4a")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.deletingLastPathComponent().path))
+        XCTAssertTrue(files.folder.path.hasPrefix(sessions.path))
+        XCTAssertFalse(files.folder.path.hasPrefix(transcriptFolder.path))
+        XCTAssertEqual(files.primaryAudio.pathExtension, "caf")
+        XCTAssertEqual(files.microphoneAudio.pathExtension, "caf")
+        XCTAssertEqual(try sessions.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+
+    func testDefaultSessionsDirectorySurvivesRestart() {
+        XCTAssertFalse(
+            StorageService.defaultSessionsDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path),
+            "$TMPDIR does not outlive the restart that interrupted the recording"
+        )
+    }
+
+    func testInterruptedSessionRestoresCalendarDetailsAndAudio() throws {
+        let sessions = try makeTempFolder()
+        let meeting = UpcomingMeeting(
+            id: "abc",
+            title: "Coffee",
+            startDate: date("2026-11-04T13:30:00Z"),
+            endDate: date("2026-11-04T14:30:00Z"),
+            organizer: MeetingPerson(name: "Jane Doe", email: "jane@example.com")
+        )
+        let service = StorageService(sessionsDirectory: sessions)
+        let files = try service.createSession(
+            RecordingSession(
+                startTime: date("2026-11-04T13:29:39Z"),
+                title: "Coffee",
+                audioSource: .systemAudio,
+                meeting: meeting
+            )
+        )
+        try Data("audio".utf8).write(to: files.primaryAudio)
+
+        // A new instance stands in for the next launch: only the disk carries over.
+        let recovered = try XCTUnwrap(StorageService(sessionsDirectory: sessions).interruptedSessions().first)
+
+        XCTAssertEqual(recovered.session.title, "Coffee")
+        XCTAssertEqual(recovered.session.audioSource, .systemAudio)
+        XCTAssertEqual(recovered.session.meeting, meeting)
+        XCTAssertEqual(try Data(contentsOf: recovered.files.primaryAudio), Data("audio".utf8))
+    }
+
+    func testInterruptedSessionsReturnOldestFirst() throws {
+        let service = StorageService(sessionsDirectory: try makeTempFolder())
+        _ = try service.createSession(session(startingAt: "2026-03-14T14:00:00Z"))
+        _ = try service.createSession(session(startingAt: "2026-03-13T14:00:00Z"))
+
+        let starts = service.interruptedSessions().map(\.session.startTime)
+
+        XCTAssertEqual(starts, starts.sorted())
+    }
+
+    func testInterruptedSessionsLeaveUnreadableFoldersInPlace() throws {
+        let sessions = try makeTempFolder()
+        let unreadable = sessions.appendingPathComponent("unreadable", isDirectory: true)
+        try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
+        let audio = unreadable.appendingPathComponent("primary.caf")
+        try Data("audio".utf8).write(to: audio)
+
+        XCTAssertTrue(StorageService(sessionsDirectory: sessions).interruptedSessions().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+    }
+
+    func testRecoveryAttemptsPersistAcrossLaunches() throws {
+        let sessions = try makeTempFolder()
+        let service = StorageService(sessionsDirectory: sessions)
+        var recording = session(startingAt: "2026-03-13T14:00:00Z")
+        let files = try service.createSession(recording)
+
+        recording.recoveryAttempts += 1
+        try service.saveSession(recording, in: files)
+
+        XCTAssertEqual(service.interruptedSessions().first?.session.recoveryAttempts, 1)
+    }
+
+    func testDeleteSessionRemovesEveryTrack() throws {
+        let sessions = try makeTempFolder()
+        let service = StorageService(sessionsDirectory: sessions)
+        let files = try service.createSession(session(startingAt: "2026-03-13T14:00:00Z"))
+        for url in [files.primaryAudio, files.microphoneAudio, files.mixedAudio] {
+            try Data("audio".utf8).write(to: url)
+        }
+
+        XCTAssertEqual(service.deleteSession(files), .deleted)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.folder.path))
+        XCTAssertTrue(service.interruptedSessions().isEmpty)
+    }
+
+    func testLastAudioWriteUsesNewestTrack() throws {
+        let service = StorageService(sessionsDirectory: try makeTempFolder())
+        let files = try service.createSession(session(startingAt: "2026-03-13T14:00:00Z"))
+        let older = date("2026-03-13T14:30:00Z")
+        let newer = date("2026-03-13T14:49:00Z")
+        try Data("a".utf8).write(to: files.primaryAudio)
+        try Data("a".utf8).write(to: files.microphoneAudio)
+        try FileManager.default.setAttributes([.modificationDate: older], ofItemAtPath: files.primaryAudio.path)
+        try FileManager.default.setAttributes([.modificationDate: newer], ofItemAtPath: files.microphoneAudio.path)
+
+        XCTAssertEqual(service.lastAudioWrite(in: files), newer)
     }
 
     func testTranscriptURLAddsDeterministicSuffixWhenMinuteCollides() throws {
@@ -30,31 +126,6 @@ final class StorageServiceTests: XCTestCase {
 
         XCTAssertEqual(first.lastPathComponent, "\(expectedBase).md")
         XCTAssertEqual(second.lastPathComponent, "\(expectedBase)-2.md")
-    }
-
-    func testCleanupTemporaryAudioFilesDeletesOnlyTokDownTempAudio() throws {
-        let userFolder = try makeTempFolder()
-        let tempFolder = try makeTempFolder()
-        let service = StorageService(temporaryDirectory: tempFolder)
-
-        let userAudioURL = userFolder.appendingPathComponent("unrelated.m4a")
-        FileManager.default.createFile(atPath: userAudioURL.path, contents: Data())
-
-        let tempAudioURL = try service.temporaryAudioURL(startTime: date("2026-03-13T14:00:00Z"))
-        FileManager.default.createFile(atPath: tempAudioURL.path, contents: Data())
-
-        service.cleanupTemporaryAudioFiles()
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: tempAudioURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: userAudioURL.path))
-    }
-
-    func testCleanupTemporaryAudioFilesIsNoOpForMissingFolder() {
-        let missing = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nonexistent-\(UUID().uuidString)", isDirectory: true)
-        let service = StorageService(temporaryDirectory: missing)
-
-        service.cleanupTemporaryAudioFiles()
     }
 
     func testDeleteFileUsesPermanentRemovalInsteadOfTrash() {
@@ -113,6 +184,10 @@ final class StorageServiceTests: XCTestCase {
         let missing = saveFolder.appendingPathComponent("nope.m4a")
 
         XCTAssertNil(service.retainAudio(missing, baseName: "x", in: saveFolder))
+    }
+
+    private func session(startingAt value: String) -> RecordingSession {
+        RecordingSession(startTime: date(value), title: "Weekly Sync", audioSource: .systemAudio, meeting: nil)
     }
 
     private func makeTempFolder() throws -> URL {

@@ -28,30 +28,12 @@ extension MenuBarCoordinator {
         message == calendarUpgradeMessage || message == calendarDeniedMessage
     }
 
-    nonisolated static func finalStatusMessage(
+    nonisolated static func cleanupStatusMessage(
         currentStatusMessage: String?,
-        didWriteTranscript: Bool,
-        cleanupResult: FileCleanupResult,
-        transcriptionSucceeded: Bool
+        cleanupResult: FileCleanupResult
     ) -> String? {
-        switch cleanupResult {
-        case let .failed(message):
-            return didWriteTranscript
-                ? "Saved transcript, but failed to delete temporary audio: \(message)"
-                : "Cleanup failed: \(message)"
-        case .deleted:
-            if !transcriptionSucceeded && currentStatusMessage == nil {
-                return "Transcription failed. Temporary audio was deleted."
-            }
-            return currentStatusMessage
-        }
-    }
-
-    nonisolated static func recordingSessionAudioSource(
-        activeSessionAudioSource: AudioSource?,
-        settingsAudioSource: AudioSource
-    ) -> AudioSource {
-        activeSessionAudioSource ?? settingsAudioSource
+        guard case let .failed(message) = cleanupResult else { return currentStatusMessage }
+        return "Saved transcript, but failed to delete session audio: \(message)"
     }
 
     /// Grace period before warning that a system-audio capture looks silent. Long enough
@@ -82,16 +64,7 @@ extension MenuBarCoordinator {
             : "No transcript saved — kept audio as \(name)."
     }
 
-    nonisolated static func fallbackAudioBaseName(startTime: Date?, title: String?) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm"
-        let prefix = formatter.string(from: startTime ?? Date())
-        let cleanedTitle = (title ?? "Recording")
-            .components(separatedBy: CharacterSet(charactersIn: "/\\:<>*?\"|,\n"))
-            .joined(separator: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = cleanedTitle.isEmpty ? "Recording" : cleanedTitle
-        return "\(prefix)_\(suffix)"
+    nonisolated static func retainedAudioSuffix(_ kept: [URL]) -> String {
+        kept.isEmpty ? "" : " Kept the audio in the save folder."
     }
 }

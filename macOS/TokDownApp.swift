@@ -52,7 +52,9 @@ struct TokDownApp: App {
     init() {
         let store = SettingsStore()
         _settingsStore = State(wrappedValue: store)
-        _coordinator = State(wrappedValue: MenuBarCoordinator(settingsStore: store))
+        let coordinator = MenuBarCoordinator(settingsStore: store)
+        _coordinator = State(wrappedValue: coordinator)
+        Task { await coordinator.recoverInterruptedSessions() }
     }
 
     var body: some Scene {
