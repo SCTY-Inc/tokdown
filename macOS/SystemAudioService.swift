@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreAudio
 import OSLog
+import Synchronization
 
 /// Captures system audio via a Core Audio process tap (macOS 14.4+).
 ///
@@ -12,24 +13,27 @@ import OSLog
 /// device*, which survives lid-close, sleep, and screen lock. Audio routing keeps
 /// working in clamshell mode; only the display goes away.
 @MainActor
-final class SystemAudioService: NSObject {
+final class SystemAudioService {
     private static let log = Logger(subsystem: "com.scty.tokdown", category: "SystemAudio")
 
     private var tapID: AudioObjectID = 0
     private var aggregateID: AudioObjectID = 0
     private var ioProcID: AudioDeviceIOProcID?
-    private var writer: TapWriter?
+    private var writer: CaptureWriter?
     private var outputURL: URL?
+    private var outputChange: OutputChangeListener?
 
     private(set) var isRecording = false
 
     func startCapture(to url: URL) async throws {
+        if isRecording { try? await stopCapture() }
         let outputDevice = try defaultOutputDevice()
         let outputUID = try deviceUID(outputDevice)
 
-        // 1. Create the tap: stereo mixdown of all system audio (global), excluding nothing.
+        // 1. Create the tap: mono mixdown of all system audio (global), excluding nothing.
         //    TokDown plays no audio while recording, so a global tap needs no self-exclusion.
-        let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        //    Speech transcription is mono-only, so mono halves disk, I/O, and caption copies.
+        let tapDescription = CATapDescription(monoGlobalTapButExcludeProcesses: [])
         tapDescription.name = "TokDown"
         tapDescription.uuid = UUID()
         tapDescription.muteBehavior = .unmuted
@@ -76,13 +80,20 @@ final class SystemAudioService: NSObject {
             throw SystemAudioError.aggregateCreationFailed(aggregateStatus)
         }
 
-        // 4. Open the output file in the tap's processing format.
+        // 4. Open the output file in the tap's processing format. The IO proc delivers at the
+        //    aggregate's rate; if that differs from the tap's, the file must follow the
+        //    aggregate or the audio plays back at the wrong speed.
+        var sampleRate = tapFormat.sampleRate
+        if let aggregateRate = Self.nominalSampleRate(newAggregateID), aggregateRate != sampleRate {
+            Self.log.notice("Aggregate rate \(aggregateRate, format: .fixed(precision: 0))Hz differs from tap rate \(sampleRate, format: .fixed(precision: 0))Hz; writing at aggregate rate")
+            sampleRate = aggregateRate
+        }
         let file: AVAudioFile
         do {
             file = try AVAudioFile(
                 forWriting: url,
                 settings: CaptureAudioFormat.settings(
-                    sampleRate: tapFormat.sampleRate,
+                    sampleRate: sampleRate,
                     channels: tapFormat.channelCount
                 ),
                 commonFormat: .pcmFormatFloat32,
@@ -94,10 +105,10 @@ final class SystemAudioService: NSObject {
             throw SystemAudioError.writeFailed(error)
         }
 
-        let tapWriter = TapWriter(file: file)
+        let tapWriter = CaptureWriter(file: file)
 
         // 5. Install the IO proc. The block runs on a Core Audio real-time thread;
-        //    TapWriter serializes file access and level metering internally.
+        //    CaptureWriter serializes file access, level metering, and live-caption fan-out.
         //    The block MUST be @Sendable: it is defined inside this @MainActor method,
         //    so without it Swift 6 infers MainActor isolation and emits an executor
         //    assertion at the block's entry. Core Audio calls the block on its own RT
@@ -134,8 +145,9 @@ final class SystemAudioService: NSObject {
         ioProcID = procID
         writer = tapWriter
         outputURL = url
+        outputChange = OutputChangeListener()
         isRecording = true
-        Self.log.info("System audio capture started: \(tapFormat.sampleRate, format: .fixed(precision: 0))Hz, \(tapFormat.channelCount)ch, interleaved=\(tapFormat.isInterleaved)")
+        Self.log.info("System audio capture started: \(sampleRate, format: .fixed(precision: 0))Hz, \(tapFormat.channelCount)ch, interleaved=\(tapFormat.isInterleaved)")
     }
 
     func stopCapture() async throws {
@@ -154,6 +166,8 @@ final class SystemAudioService: NSObject {
 
         let url = outputURL
         let snapshot = writer?.finish()
+        outputChange?.remove()
+        outputChange = nil
 
         ioProcID = nil
         aggregateID = 0
@@ -164,6 +178,9 @@ final class SystemAudioService: NSObject {
 
         let frames = snapshot?.frames ?? 0
         Self.log.info("System audio capture stopped: \(frames) frames written, audible=\(snapshot?.heardAudio ?? false)")
+        if let dropped = snapshot?.droppedBuffers, dropped > 0 {
+            Self.log.error("System audio dropped \(dropped) buffers that did not match the capture format")
+        }
 
         if let writeError = snapshot?.writeError {
             throw SystemAudioError.writeFailed(writeError)
@@ -174,10 +191,25 @@ final class SystemAudioService: NSObject {
         }
     }
 
-    /// Whether any audible (above-noise-floor) signal has been captured so far.
-    /// Polled by the coordinator to warn the user live if the capture is silent.
-    func hasCapturedAudibleSignal() -> Bool {
-        writer?.snapshot().heardAudio ?? false
+    /// Processing format of the active capture writer, or nil when idle.
+    var captureFormat: AVAudioFormat? { writer?.format }
+
+    /// Fans captured buffers out for live captions, or stops when nil. No effect when idle.
+    func setLiveSink(_ sink: LiveAudioSink?) {
+        writer?.setSink(sink)
+    }
+
+    /// Live capture state, polled each second by the coordinator for health warnings.
+    /// Nil when not recording.
+    func captureSnapshot() -> SystemCaptureSnapshot? {
+        guard let snapshot = writer?.snapshot() else { return nil }
+        return SystemCaptureSnapshot(
+            frames: snapshot.frames,
+            heardAudio: snapshot.heardAudio,
+            writeError: snapshot.writeError?.localizedDescription,
+            droppedBuffers: snapshot.droppedBuffers,
+            outputDeviceChanged: outputChange?.changed ?? false
+        )
     }
 
     // MARK: - Core Audio helpers
@@ -216,6 +248,18 @@ final class SystemAudioService: NSObject {
         return uid.takeRetainedValue() as String
     }
 
+    private static func nominalSampleRate(_ device: AudioObjectID) -> Double? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate)
+        return status == noErr && rate > 0 ? rate : nil
+    }
+
     private static func tapStreamFormat(_ tap: AudioObjectID) throws -> AVAudioFormat {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioTapPropertyFormat,
@@ -237,70 +281,65 @@ final class SystemAudioService: NSObject {
     }
 }
 
-/// Serializes real-time IO-proc writes to the audio file and tracks level metering.
-/// `@unchecked Sendable`: the IO proc runs off the main actor; all mutable state is
-/// guarded by `lock`. The PCM buffer aliases the callback's `AudioBufferList` and is
-/// written synchronously inside the callback, so its backing memory stays valid.
-private final class TapWriter: @unchecked Sendable {
-    /// ~ -50 dBFS. Above this we treat the capture as carrying real signal, not the
-    /// digital-silence/noise floor produced by a dead capture path.
-    static let silenceThreshold: Float = 0.003
+struct SystemCaptureSnapshot: Equatable, Sendable {
+    let frames: Int64
+    let heardAudio: Bool
+    let writeError: String?
+    let droppedBuffers: Int
+    let outputDeviceChanged: Bool
+}
 
-    private let file: AVAudioFile
-    private let format: AVAudioFormat
-    private let lock = NSLock()
-    private var heardAudio = false
-    private var frames: Int64 = 0
-    private var writeError: Error?
-
-    init(file: AVAudioFile) {
-        self.file = file
-        self.format = file.processingFormat
+/// Flags a change of the default output device. The aggregate stays bound to the device
+/// it was built on, so audio played on a new device is not captured.
+/// The listener block is `@Sendable` and runs on a private queue: it only sets an atomic
+/// flag, which the coordinator polls on its timer. No main-actor hop from the callback.
+private final class OutputChangeListener: Sendable {
+    private final class Flag: Sendable {
+        let value = Atomic<Bool>(false)
     }
 
-    func ingest(_ bufferList: UnsafePointer<AudioBufferList>) {
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: bufferList) else { return }
+    private static let log = Logger(subsystem: "com.scty.tokdown", category: "SystemAudio")
+    private let flag: Flag
+    private let queue = DispatchQueue(label: "com.scty.tokdown.output-change")
+    /// Kept as the exact block object registered: removal matches by block identity.
+    private let block: @convention(block) @Sendable (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void
+    private let isRegistered: Bool
+    private let removed = Atomic<Bool>(false)
 
-        var peak: Float = 0
-        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferList))
-        for buffer in buffers {
-            guard let data = buffer.mData else { continue }
-            let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-            let samples = data.assumingMemoryBound(to: Float.self)
-            var i = 0
-            while i < count {
-                let amplitude = abs(samples[i])
-                if amplitude > peak { peak = amplitude }
-                i += 1
-            }
+    private static var address: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    init() {
+        let flag = Flag()
+        self.flag = flag
+        self.block = { _, _ in flag.value.store(true, ordering: .relaxed) }
+        var address = Self.address
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &address, queue, block
+        )
+        isRegistered = status == noErr
+        if !isRegistered {
+            Self.log.error("Could not watch the default output device (\(status))")
         }
-
-        lock.lock()
-        if writeError == nil {
-            do {
-                try file.write(from: pcm)
-                frames += Int64(pcm.frameLength)
-            } catch {
-                writeError = error
-            }
-        }
-        if peak > Self.silenceThreshold { heardAudio = true }
-        lock.unlock()
     }
 
-    func snapshot() -> (heardAudio: Bool, frames: Int64, writeError: Error?) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (heardAudio, frames, writeError)
+    deinit {
+        remove()
     }
 
-    /// Closes the file so it is complete before the caller reads it. The IO proc must
-    /// already be stopped; a later write would fail.
-    func finish() -> (heardAudio: Bool, frames: Int64, writeError: Error?) {
-        lock.lock()
-        file.close()
-        lock.unlock()
-        return snapshot()
+    var changed: Bool { flag.value.load(ordering: .relaxed) }
+
+    func remove() {
+        guard isRegistered, !removed.exchange(true, ordering: .relaxed) else { return }
+        var address = Self.address
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &address, queue, block
+        )
     }
 }
 

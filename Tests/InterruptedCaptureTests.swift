@@ -21,24 +21,62 @@ struct InterruptedCaptureTests {
         #expect(SessionFiles(folder: folder).hasAudio(at: interrupted))
     }
 
+    /// Meeting Audio transcribes each track on its own, so each unclosed track must report
+    /// its real duration: an overlong one (as ADTS did) skews every timestamp after it.
     @Test
-    func unclosedTracksStillMix() async throws {
+    func unclosedTracksKeepTheirDuration() throws {
         let folder = try makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let systemWriter = try makeWriter(at: folder.appendingPathComponent("system-live.caf"))
-        let microphoneWriter = try makeWriter(at: folder.appendingPathComponent("microphone-live.caf"))
+        let microphoneWriter = try makeWriter(
+            at: folder.appendingPathComponent("microphone-live.caf"),
+            sampleRate: 44_100,
+            channels: 1
+        )
         try writeTone(to: systemWriter, seconds: 5)
         try writeTone(to: microphoneWriter, seconds: 5)
 
-        let mixed = try await AudioMixingService().mix(
-            systemAudioURL: try snapshot(of: systemWriter, in: folder, named: "system.caf"),
-            microphoneURL: try snapshot(of: microphoneWriter, in: folder, named: "microphone.caf"),
-            outputURL: folder.appendingPathComponent("mixed.m4a")
-        )
+        for track in [
+            try snapshot(of: systemWriter, in: folder, named: "primary.caf"),
+            try snapshot(of: microphoneWriter, in: folder, named: "microphone.caf")
+        ] {
+            let file = try AVAudioFile(forReading: track)
+            let seconds = Double(file.length) / file.fileFormat.sampleRate
+            #expect(seconds > 4)
+            #expect(seconds <= 5.01)
+        }
+    }
 
-        let file = try AVAudioFile(forReading: mixed)
-        #expect(Double(file.length) / file.fileFormat.sampleRate > 4)
+    /// The microphone track goes through `CaptureWriter` from the engine tap. Buffers it has
+    /// written must survive a process that never calls `finish()`.
+    @Test
+    func unclosedMicrophoneWriterStaysReadable() throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let file = try makeWriter(at: folder.appendingPathComponent("microphone-live.caf"), sampleRate: 48_000, channels: 1)
+        let writer = CaptureWriter(file: file)
+        let format = file.processingFormat
+        for _ in 0..<30 {
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+            buffer.frameLength = 4_800
+            let samples = try #require(buffer.floatChannelData?[0])
+            for frame in 0..<4_800 { samples[frame] = sin(Float(frame) * 0.05) * 0.4 }
+            writer.write(buffer)
+        }
+
+        let state = writer.snapshot()
+        #expect(state.frames == 144_000)
+        #expect(state.heardAudio)
+        #expect(state.writeError == nil)
+
+        let interrupted = try snapshot(of: file, in: folder, named: "microphone.caf")
+        let reread = try AVAudioFile(forReading: interrupted)
+        let seconds = Double(reread.length) / reread.fileFormat.sampleRate
+        #expect(seconds > 2.5)
+        #expect(seconds <= 3.01)
+        withExtendedLifetime(writer) {}
     }
 
     private func makeFolder() throws -> URL {
@@ -48,17 +86,21 @@ struct InterruptedCaptureTests {
         return folder
     }
 
-    private func makeWriter(at url: URL) throws -> AVAudioFile {
+    private func makeWriter(
+        at url: URL,
+        sampleRate: Double = 48_000,
+        channels: AVAudioChannelCount = 2
+    ) throws -> AVAudioFile {
         try AVAudioFile(
             forWriting: url,
-            settings: CaptureAudioFormat.settings(sampleRate: 48_000, channels: 2),
+            settings: CaptureAudioFormat.settings(sampleRate: sampleRate, channels: channels),
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
     }
 
     private func writeTone(to file: AVAudioFile, seconds: Int) throws {
-        let frames: AVAudioFrameCount = 4_800
+        let frames = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
         let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames))
         buffer.frameLength = frames
         var phase: Float = 0

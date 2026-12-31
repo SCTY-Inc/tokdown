@@ -89,7 +89,9 @@ final class StorageServiceTests: XCTestCase {
         let sessions = try makeTempFolder()
         let service = StorageService(sessionsDirectory: sessions)
         let files = try service.createSession(session(startingAt: "2026-03-13T14:00:00Z"))
-        for url in [files.primaryAudio, files.microphoneAudio, files.mixedAudio] {
+        // mixed.m4a: left behind by sessions from builds that mixed tracks before transcribing.
+        let legacyMix = files.folder.appendingPathComponent("mixed.m4a")
+        for url in [files.primaryAudio, files.microphoneAudio, legacyMix] {
             try Data("audio".utf8).write(to: url)
         }
 

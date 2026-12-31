@@ -30,20 +30,45 @@ enum AudioSource: String, Codable, CaseIterable, Identifiable {
 struct AppSettings: Codable, Sendable {
     var saveFolderPath: String
     var audioSource: AudioSource
+    /// Names and terms passed to the speech model as recognition hints.
+    var vocabulary: [String]
+    /// Floating caption overlay while recording. Preview only; the saved transcript is unaffected.
+    var showLiveCaptions: Bool
+    /// Asks screen capture to leave the caption overlay out. Best effort on recent macOS.
+    var hideCaptionsFromScreenShare: Bool
 
-    init(saveFolderPath: String, audioSource: AudioSource = .systemAudio) {
+    init(
+        saveFolderPath: String,
+        audioSource: AudioSource = .systemAudio,
+        vocabulary: [String] = [],
+        showLiveCaptions: Bool = true,
+        hideCaptionsFromScreenShare: Bool = true
+    ) {
         self.saveFolderPath = saveFolderPath
         self.audioSource = audioSource
+        self.vocabulary = vocabulary
+        self.showLiveCaptions = showLiveCaptions
+        self.hideCaptionsFromScreenShare = hideCaptionsFromScreenShare
     }
 
     private enum CodingKeys: String, CodingKey {
-        case saveFolderPath, audioSource
+        case saveFolderPath, audioSource, vocabulary, showLiveCaptions, hideCaptionsFromScreenShare
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         saveFolderPath = try container.decode(String.self, forKey: .saveFolderPath)
         audioSource = try container.decodeIfPresent(AudioSource.self, forKey: .audioSource) ?? .systemAudio
+        vocabulary = try container.decodeIfPresent([String].self, forKey: .vocabulary) ?? []
+        showLiveCaptions = try container.decodeIfPresent(Bool.self, forKey: .showLiveCaptions) ?? true
+        hideCaptionsFromScreenShare = try container.decodeIfPresent(Bool.self, forKey: .hideCaptionsFromScreenShare) ?? true
+    }
+
+    /// Splits the comma-separated settings field into trimmed, non-empty terms.
+    static func parseVocabulary(_ text: String) -> [String] {
+        text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }
 
@@ -135,19 +160,25 @@ struct UpcomingMeeting: Identifiable, Hashable, Codable {
     }
 
     var timeWindowLabel: String {
-        "\(Self.timeFormatter.string(from: startDate)) – \(Self.timeFormatter.string(from: endDate))"
+        "\(startDate.formatted(Self.timeFormatStyle)) – \(endDate.formatted(Self.timeFormatStyle))"
     }
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "h:mm a"
-        return f
-    }()
+    private static let timeFormatStyle = Date.VerbatimFormatStyle(
+        format: "\(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits) \(dayPeriod: .standard(.abbreviated))",
+        locale: Locale(identifier: "en_US_POSIX"),
+        timeZone: .autoupdatingCurrent,
+        calendar: Calendar(identifier: .gregorian)
+    )
 }
 
-struct TranscriptLine: Sendable {
+struct TranscriptLine: Sendable, Equatable {
     let timestamp: TimeInterval
     let text: String
+    /// "Me" or "Them" in Meeting Audio; nil for a single-track recording.
+    var speaker: String? = nil
+
+    static let me = "Me"
+    static let them = "Them"
 }
 
 private extension String {

@@ -49,7 +49,10 @@ iconutil -c icns -o "${APP_BUNDLE_PATH}/Contents/Resources/TokDown.icns" "$ICONS
 rm -rf "$ICONSET_DIR"
 
 echo "Signing ${APP_BUNDLE_NAME}..."
-mapfile -t IDENTITIES < <(security find-identity -v -p codesigning | sed -n 's/.*"\(.*\)".*/\1/p')
+IDENTITIES=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && IDENTITIES+=("$line")
+done < <(security find-identity -v -p codesigning | sed -n 's/.*"\(.*\)".*/\1/p')
 
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
   IDENTITY="${SIGNING_IDENTITY}"

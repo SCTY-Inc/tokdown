@@ -3,7 +3,6 @@ import AppKit
 
 struct MenuBarContentView: View {
     @Environment(MenuBarCoordinator.self) private var coordinator
-    @Environment(SettingsStore.self) private var settingsStore
 
     var body: some View {
         Group {
@@ -15,6 +14,12 @@ struct MenuBarContentView: View {
                 }
                 Button(action: { Task { await coordinator.stopRecording() } }) {
                     Label("Stop Recording", systemImage: "stop.circle")
+                }
+                Button(action: { coordinator.toggleLiveCaptions() }) {
+                    Label(
+                        coordinator.liveCaptionsVisible ? "Hide Live Captions" : "Show Live Captions",
+                        systemImage: "captions.bubble"
+                    )
                 }
                 if let warning = coordinator.captureWarning {
                     Label {
@@ -44,6 +49,7 @@ struct MenuBarContentView: View {
                                 Image(systemName: "calendar")
                             }
                         }
+                        .disabled(coordinator.isStarting)
                     }
 
                     Divider()
@@ -52,6 +58,7 @@ struct MenuBarContentView: View {
                 Button(action: { Task { await coordinator.startRecording() } }) {
                     Label("Record", systemImage: "waveform")
                 }
+                .disabled(coordinator.isStarting)
             }
 
             if let msg = coordinator.statusMessage {
@@ -73,7 +80,7 @@ struct MenuBarContentView: View {
             }
 
             Button(action: {
-                SettingsWindowManager.shared.show(settingsStore: settingsStore)
+                SettingsWindowManager.shared.show(coordinator: coordinator)
             }) {
                 Label("Settings", systemImage: "gear")
             }
@@ -90,7 +97,11 @@ struct MenuBarContentView: View {
 }
 
 struct SettingsWindowView: View {
-    var settingsStore: SettingsStore
+    var coordinator: MenuBarCoordinator
+    private var settingsStore: SettingsStore { coordinator.settingsStore }
+    /// Edited as typed text and parsed on change, so a trailing comma is not stripped
+    /// while the user is still typing the next term.
+    @State private var vocabularyText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -124,6 +135,42 @@ struct SettingsWindowView: View {
 
             Button("Choose Folder…") { chooseSaveFolder() }
 
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Vocabulary", systemImage: "character.book.closed")
+                    .font(.headline)
+
+                TextField("Vocabulary", text: $vocabularyText, prompt: Text("Comma-separated"))
+                    .labelsHidden()
+                    .onChange(of: vocabularyText) { _, newValue in
+                        settingsStore.settings.vocabulary = AppSettings.parseVocabulary(newValue)
+                        settingsStore.save()
+                    }
+
+                Text("Names and terms to help recognition, e.g. Claude, GiveCare")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Live Captions", systemImage: "captions.bubble")
+                    .font(.headline)
+
+                // Through the coordinator, so a recording in progress reacts immediately.
+                Toggle("Show live captions while recording", isOn: Binding(
+                    get: { settingsStore.settings.showLiveCaptions },
+                    set: { coordinator.setLiveCaptionsVisible($0) }
+                ))
+                Toggle("Hide captions from screen sharing", isOn: Binding(
+                    get: { settingsStore.settings.hideCaptionsFromScreenShare },
+                    set: { coordinator.setCaptionsHiddenFromScreenShare($0) }
+                ))
+
+                Text("A quick on-screen preview. The saved transcript comes from a more accurate pass after you stop. Some screen-sharing apps may still capture the captions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Text("Upcoming meetings appear directly in the menu bar when calendar access is allowed.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -133,6 +180,9 @@ struct SettingsWindowView: View {
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            vocabularyText = settingsStore.settings.vocabulary.joined(separator: ", ")
+        }
     }
 
     private func chooseSaveFolder() {

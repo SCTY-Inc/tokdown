@@ -2,7 +2,7 @@ import Foundation
 @preconcurrency import EventKit
 
 @MainActor
-final class CalendarService: NSObject {
+final class CalendarService {
     enum CalendarReadAccessState: Equatable {
         case allowed
         case upgradeRequired

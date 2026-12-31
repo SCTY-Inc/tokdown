@@ -9,6 +9,9 @@ struct RecordingSession: Codable {
     let audioSource: AudioSource
     let meeting: UpcomingMeeting?
     var recoveryAttempts = 0
+    /// Name of the transcript already saved for this session. Set only when a track could
+    /// not be moved after a usable transcript; recovery then moves audio, never re-transcribes.
+    var savedTranscript: String?
 }
 
 /// Fixed layout of one session folder under TokDown's Application Support directory.
@@ -19,8 +22,9 @@ struct SessionFiles {
     /// System audio for Meeting Audio; the only track for Microphone Only.
     var primaryAudio: URL { folder.appendingPathComponent("primary.caf") }
     var microphoneAudio: URL { folder.appendingPathComponent("microphone.caf") }
-    var mixedAudio: URL { folder.appendingPathComponent("mixed.m4a") }
 
+    /// Readable with at least one frame: worth transcribing. Never use this to decide what
+    /// to keep; see `StorageService.holdsData`.
     func hasAudio(at url: URL) -> Bool {
         guard let file = try? AVAudioFile(forReading: url) else { return false }
         return file.length > 0

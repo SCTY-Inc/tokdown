@@ -5,33 +5,48 @@ import CoreMedia
 
 @MainActor
 final class TranscriptionService {
-    func ensureModelAvailable() async throws {
-        let transcriber = SpeechTranscriber(locale: .current, preset: .transcription)
-        let status = await AssetInventory.status(forModules: [transcriber])
-        switch status {
+    /// Most contextual strings passed to the analyzer. Calendar invites can list hundreds of
+    /// attendees; the hint helps names and rare terms, not a whole directory.
+    nonisolated static let maxContextualStrings = 100
+
+    /// Accurate, final-only results for finished files. The progressive preset adds
+    /// `.fastResults`, which trades word accuracy for latency TokDown never uses.
+    private nonisolated static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
+        SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            reportingOptions: [],
+            attributeOptions: [.audioTimeRange]
+        )
+    }
+
+    /// Resolves the speech locale and installs its model if needed. `onDownload` runs once,
+    /// before a download starts, so the caller can show progress.
+    @discardableResult
+    func prepareModel(onDownload: () -> Void = {}) async throws -> Locale {
+        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: .current) else {
+            throw TranscriptionError.modelNotInstalled(Locale.current.identifier)
+        }
+        let transcriber = Self.makeTranscriber(locale: locale)
+        switch await AssetInventory.status(forModules: [transcriber]) {
         case .installed:
-            return
+            return locale
         case .supported, .downloading:
-            guard let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) else { return }
-            try await request.downloadAndInstall()
+            onDownload()
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                try await request.downloadAndInstall()
+            }
+            return locale
         case .unsupported:
-            throw TranscriptionError.modelNotInstalled
+            throw TranscriptionError.modelNotInstalled(locale.identifier)
         @unknown default:
-            return
+            return locale
         }
     }
 
-    func modelNeedsDownload() async -> Bool {
-        let transcriber = SpeechTranscriber(locale: .current, preset: .transcription)
-        let status = await AssetInventory.status(forModules: [transcriber])
-        switch status {
-        case .installed: return false
-        default: return true
-        }
-    }
-
-    func transcribe(audioURL: URL) async throws -> (fullText: String, lines: [TranscriptLine]) {
-        try await ensureModelAvailable()
+    /// Final transcript lines for one audio file, without speaker labels.
+    func transcribe(audioURL: URL, contextualStrings: [String] = []) async throws -> [TranscriptLine] {
+        let locale = try await prepareModel()
 
         // Scale the watchdog to the recording length. A fixed 5-min cap silently
         // failed long recordings ("(Transcription failed)" on good audio); on-device
@@ -39,18 +54,18 @@ final class TranscriptionService {
         // a safe upper bound that still catches a genuinely hung analyzer.
         let timeoutSeconds = Self.transcriptionTimeoutSeconds(forAudioAt: audioURL)
 
-        return try await withThrowingTaskGroup(of: (String, [TranscriptLine]).self) { group in
+        return try await withThrowingTaskGroup(of: [TranscriptLine].self) { group in
             group.addTask {
-                let transcriber = SpeechTranscriber(
-                    locale: .current,
-                    preset: .timeIndexedProgressiveTranscription
-                )
+                let transcriber = Self.makeTranscriber(locale: locale)
+                let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
+                let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
+                if !contextualStrings.isEmpty {
+                    let context = AnalysisContext()
+                    context.contextualStrings[.general] = contextualStrings
+                    try await analyzer.setContext(context)
+                }
                 let audioFile = try AVAudioFile(forReading: audioURL)
-                let analyzer = try await SpeechAnalyzer(
-                    inputAudioFile: audioFile,
-                    modules: [transcriber],
-                    finishAfterFile: true
-                )
+                try await analyzer.start(inputAudioFile: audioFile, finishAfterFile: true)
 
                 var lines: [TranscriptLine] = []
                 for try await result in transcriber.results where result.isFinal {
@@ -62,7 +77,7 @@ final class TranscriptionService {
                     }
                 }
                 _ = analyzer  // must follow the async loop — prevents ARC from dropping before pipeline drains
-                return (lines.map(\.text).joined(separator: " "), lines)
+                return lines
             }
 
             group.addTask {
@@ -76,6 +91,32 @@ final class TranscriptionService {
             }
             return result
         }
+    }
+
+    /// Releases speech models kept warm across sequential tracks once a session is done.
+    func releaseRetainedModels() async {
+        await SpeechModels.endRetention()
+    }
+
+    /// Recognition hints: meeting title, organizer and attendee names, then the user's
+    /// vocabulary. Trimmed, de-duplicated case-insensitively, capped.
+    nonisolated static func contextualStrings(meeting: UpcomingMeeting?, vocabulary: [String]) -> [String] {
+        var candidates: [String] = []
+        if let meeting {
+            candidates.append(meeting.title)
+            candidates.append(contentsOf: ([meeting.organizer] + meeting.attendees).compactMap { $0?.name })
+        }
+        candidates.append(contentsOf: vocabulary)
+
+        var seen = Set<String>()
+        var strings: [String] = []
+        for candidate in candidates {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            strings.append(trimmed)
+            if strings.count == maxContextualStrings { break }
+        }
+        return strings
     }
 
     /// Watchdog budget: at least 5 min, otherwise ~2x the audio duration plus a
@@ -106,13 +147,13 @@ final class TranscriptionService {
 }
 
 enum TranscriptionError: LocalizedError {
-    case modelNotInstalled
+    case modelNotInstalled(String)
     case timeout
 
     var errorDescription: String? {
         switch self {
-        case .modelNotInstalled:
-            return "Speech model not available for this locale."
+        case .modelNotInstalled(let locale):
+            return "Speech model not available for \(locale)."
         case .timeout:
             return "Transcription timed out. The speech model may be unavailable or the recording too long."
         }

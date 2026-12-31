@@ -7,17 +7,16 @@ final class SettingsWindowManager {
 
     private var windowController: NSWindowController?
 
-    func show(settingsStore: SettingsStore) {
-        let windowSize = NSSize(width: 420, height: 290)
+    func show(coordinator: MenuBarCoordinator) {
+        let windowSize = NSSize(width: 420, height: 530)
 
         if windowController == nil {
-            let hostingController = NSHostingController(rootView: SettingsWindowView(settingsStore: settingsStore))
+            let hostingController = NSHostingController(rootView: SettingsWindowView(coordinator: coordinator))
             let window = NSWindow(contentViewController: hostingController)
             window.title = "Settings"
             window.styleMask = [.titled, .closable]
             window.setContentSize(windowSize)
             window.minSize = windowSize
-            window.maxSize = windowSize
             window.isReleasedWhenClosed = false
             windowController = NSWindowController(window: window)
         }
@@ -46,13 +45,10 @@ private struct MenuBarLabelView: View {
 
 @main
 struct TokDownApp: App {
-    @State private var settingsStore: SettingsStore
     @State private var coordinator: MenuBarCoordinator
 
     init() {
-        let store = SettingsStore()
-        _settingsStore = State(wrappedValue: store)
-        let coordinator = MenuBarCoordinator(settingsStore: store)
+        let coordinator = MenuBarCoordinator(settingsStore: SettingsStore())
         _coordinator = State(wrappedValue: coordinator)
         Task { await coordinator.recoverInterruptedSessions() }
     }
@@ -61,7 +57,6 @@ struct TokDownApp: App {
         MenuBarExtra {
             MenuBarContentView()
                 .environment(coordinator)
-                .environment(settingsStore)
         } label: {
             MenuBarLabelView(
                 state: coordinator.state,

@@ -27,4 +27,31 @@ final class TranscriptionServiceTests: XCTestCase {
             TranscriptionService.unknownDurationTimeoutSeconds
         )
     }
+
+    func testContextualStringsUseMeetingNamesThenVocabularyWithoutDuplicates() {
+        let meeting = UpcomingMeeting(
+            id: "1",
+            title: "GiveCare sync",
+            startDate: Date(),
+            endDate: Date(),
+            organizer: MeetingPerson(name: "Jane Doe", email: "jane@example.com"),
+            attendees: [
+                MeetingPerson(name: "jane doe", email: "jane@example.com"),
+                MeetingPerson(email: "noname@example.com"),
+                MeetingPerson(name: "Alex Smith")
+            ]
+        )
+
+        XCTAssertEqual(
+            TranscriptionService.contextualStrings(meeting: meeting, vocabulary: ["  Claude ", "", "alex smith"]),
+            ["GiveCare sync", "Jane Doe", "Alex Smith", "Claude"]
+        )
+    }
+
+    func testContextualStringsAreCapped() {
+        let vocabulary = (0..<250).map { "term\($0)" }
+        let strings = TranscriptionService.contextualStrings(meeting: nil, vocabulary: vocabulary)
+        XCTAssertEqual(strings.count, TranscriptionService.maxContextualStrings)
+        XCTAssertEqual(strings.first, "term0")
+    }
 }

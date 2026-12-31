@@ -46,4 +46,40 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(settings.saveFolderPath, "/tmp/custom")
         XCTAssertEqual(settings.audioSource, .systemAudio)
     }
+
+    func testSettingsSavedBeforeVocabularyDecodeWithEmptyVocabulary() throws {
+        let oldJSON = #"{"saveFolderPath":"/tmp/custom","audioSource":"microphone"}"#
+        let settings = try JSONDecoder().decode(AppSettings.self, from: Data(oldJSON.utf8))
+
+        XCTAssertEqual(settings.audioSource, .microphone)
+        XCTAssertEqual(settings.vocabulary, [])
+        XCTAssertTrue(settings.showLiveCaptions)
+        XCTAssertTrue(settings.hideCaptionsFromScreenShare)
+    }
+
+    func testLiveCaptionSettingsRoundTrip() {
+        let suite = makeSuite()
+        let store = SettingsStore(defaults: suite)
+        store.settings.showLiveCaptions = false
+        store.settings.hideCaptionsFromScreenShare = false
+        store.save()
+
+        let restored = SettingsStore(defaults: suite).settings
+        XCTAssertFalse(restored.showLiveCaptions)
+        XCTAssertFalse(restored.hideCaptionsFromScreenShare)
+    }
+
+    func testVocabularyRoundTrips() {
+        let suite = makeSuite()
+        let store = SettingsStore(defaults: suite)
+        store.settings.vocabulary = ["Claude", "GiveCare"]
+        store.save()
+
+        XCTAssertEqual(SettingsStore(defaults: suite).settings.vocabulary, ["Claude", "GiveCare"])
+    }
+
+    func testParseVocabularyTrimsAndDropsEmptyTerms() {
+        XCTAssertEqual(AppSettings.parseVocabulary(" Claude, GiveCare ,, ,Jane Doe,"), ["Claude", "GiveCare", "Jane Doe"])
+        XCTAssertEqual(AppSettings.parseVocabulary(""), [])
+    }
 }

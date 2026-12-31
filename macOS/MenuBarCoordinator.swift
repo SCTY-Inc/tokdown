@@ -12,23 +12,25 @@ final class MenuBarCoordinator {
     private(set) var latestTranscriptURL: URL?
     var statusMessage: String?
     private(set) var statusMessageIsError = true
-    /// Live warning shown during recording when a system-audio capture appears silent.
+    /// Live warning shown during recording when a track looks silent, stalled, or at risk.
     private(set) var captureWarning: String?
 
     let settingsStore: SettingsStore
 
     private let calendarService = CalendarService()
-    private let recordingService = RecordingService()
-    private let meetingMicrophoneRecorder = RecordingService()
-    private let systemAudioService = SystemAudioService()
-    private let audioMixingService = AudioMixingService()
+    let recordingService = RecordingService()
+    let meetingMicrophoneRecorder = RecordingService()
+    let systemAudioService = SystemAudioService()
     private let transcriptionService = TranscriptionService()
-    private let storageService = StorageService()
+    let storageService = StorageService()
     private let transcriptFormatter = TranscriptFormatter()
+    /// Preview only: never affects capture, recovery, or the saved transcript.
+    let liveCaptions = LiveCaptionController()
 
     private var activeSession: RecordingSession?
     private var activeFiles: SessionFiles?
     private var timerTask: Task<Void, Never>?
+    @ObservationIgnored private var healthTracker: CaptureHealthTracker?
     private var isHandlingRecordingAction = false
     @ObservationIgnored private var calendarChangeObserver: NSObjectProtocol?
 
@@ -38,6 +40,8 @@ final class MenuBarCoordinator {
     private static let maxRecoveryAttempts = 2
 
     var activeTitle: String? { activeSession?.title }
+
+    var isStarting: Bool { state == .idle && isHandlingRecordingAction }
 
     var menuTitle: String {
         state == .recording ? formattedElapsed : ""
@@ -89,12 +93,16 @@ final class MenuBarCoordinator {
         let label = meeting?.title ?? sessionAudioSource.title
         let useSystemAudio = sessionAudioSource == .systemAudio
 
-        if await transcriptionService.modelNeedsDownload() {
-            setStatusMessage("Preparing local speech model...", isError: false)
+        if let refusal = DiskSpace.startRefusal(availableBytes: storageService.availableCapacity()) {
+            setStatusMessage(refusal)
+            return
         }
 
+        let locale: Locale
         do {
-            try await transcriptionService.ensureModelAvailable()
+            locale = try await transcriptionService.prepareModel {
+                setStatusMessage("Preparing local speech model...", isError: false)
+            }
         } catch {
             setStatusMessage("Speech model unavailable: \(error.localizedDescription)")
             return
@@ -137,9 +145,11 @@ final class MenuBarCoordinator {
             activeSession = session
             activeFiles = files
             captureWarning = nil
+            healthTracker = CaptureHealthTracker(startedAt: Date())
             state = .recording
             elapsedSeconds = 0
             startElapsedTimer()
+            startLiveCaptions(for: session, locale: locale)
             Self.log.notice("Recording started: \(sessionAudioSource.rawValue, privacy: .public)")
         } catch {
             if let createdFiles { storageService.deleteSession(createdFiles) }
@@ -152,22 +162,30 @@ final class MenuBarCoordinator {
               let session = activeSession, let files = activeFiles else { return }
         isHandlingRecordingAction = true
         defer { isHandlingRecordingAction = false }
+        liveCaptions.end()
         stopElapsedTimer()
         captureWarning = nil
 
         var systemCaptureError: Error?
+        let microphone: MicrophoneCaptureSnapshot?
         if session.audioSource == .systemAudio {
-            meetingMicrophoneRecorder.stopRecording()
+            microphone = meetingMicrophoneRecorder.stopRecording()
             do {
                 try await systemAudioService.stopCapture()
             } catch {
                 systemCaptureError = error
             }
         } else {
-            recordingService.stopRecording()
+            microphone = recordingService.stopRecording()
         }
 
-        await finish(session, files: files, endTime: Date(), systemCaptureError: systemCaptureError)
+        await finish(
+            session,
+            files: files,
+            endTime: Date(),
+            systemCaptureError: systemCaptureError,
+            microphoneWarning: Self.microphoneIncompleteWarning(microphone)
+        )
         await loadMeetings()
     }
 
@@ -178,13 +196,27 @@ final class MenuBarCoordinator {
         isHandlingRecordingAction = true
         defer { isHandlingRecordingAction = false }
 
-        for (interrupted, files) in storageService.interruptedSessions() {
-            var session = interrupted
+        let interrupted = storageService.interruptedSessions()
+        if !interrupted.isEmpty {
+            state = .transcribing
+        }
+        defer { state = .idle }
+
+        var firstError: String?
+        for (item, files) in interrupted {
+            var session = item
             Self.log.notice("Recovering interrupted session, attempt \(session.recoveryAttempts + 1)")
 
+            if let transcriptName = session.savedTranscript {
+                retainLeftoverAudio(of: session, files: files, transcriptName: transcriptName)
+                if statusMessageIsError, let msg = statusMessage, firstError == nil { firstError = msg }
+                continue
+            }
             guard session.recoveryAttempts < Self.maxRecoveryAttempts else {
-                let kept = retainSourceAudio(of: session, files: files)
-                setStatusMessage("Could not recover \(session.title).\(Self.retainedAudioSuffix(kept))")
+                let outcome = retainAllAudio(of: session, files: files)
+                let msg = "Could not recover \(session.title).\(Self.retainedAudioSuffix(outcome))"
+                setStatusMessage(msg)
+                if firstError == nil { firstError = msg }
                 continue
             }
 
@@ -194,11 +226,17 @@ final class MenuBarCoordinator {
             await finish(
                 session,
                 files: files,
-                endTime: storageService.lastAudioWrite(in: files) ?? session.startTime
+                endTime: storageService.lastAudioWrite(in: files) ?? session.startTime,
+                resetStateToIdle: false
             )
-            if statusMessage == nil {
+            if statusMessageIsError, let msg = statusMessage, firstError == nil {
+                firstError = msg
+            } else if statusMessage == nil {
                 setStatusMessage("Recovered interrupted recording: \(session.title)", isError: false)
             }
+        }
+        if let firstError {
+            setStatusMessage(firstError)
         }
 
         await loadMeetings()
@@ -206,8 +244,13 @@ final class MenuBarCoordinator {
 
     // MARK: - Finishing a session
 
+    private struct TrackInput {
+        let url: URL
+        let speaker: String?
+    }
+
     private struct TranscriptionInput {
-        let audioURL: URL
+        let tracks: [TrackInput]
         let audioSource: AudioSource
         let warning: String?
     }
@@ -218,33 +261,45 @@ final class MenuBarCoordinator {
         _ session: RecordingSession,
         files: SessionFiles,
         endTime: Date,
-        systemCaptureError: Error? = nil
+        systemCaptureError: Error? = nil,
+        microphoneWarning: String? = nil,
+        resetStateToIdle: Bool = true
     ) async {
         state = .transcribing
-        defer { resetSessionState() }
+        defer { resetSessionState(setIdle: resetStateToIdle) }
 
-        guard let input = await prepareTranscriptionInput(
+        guard let input = prepareTranscriptionInput(
             session,
             files: files,
-            systemCaptureError: systemCaptureError
+            systemCaptureError: systemCaptureError,
+            microphoneWarning: microphoneWarning
         ) else { return }
 
-        var lines: [TranscriptLine] = []
-        var fullText = ""
-        var transcriptionSucceeded = false
-
-        do {
-            let result = try await transcriptionService.transcribe(audioURL: input.audioURL)
-            fullText = result.fullText
-            lines = result.lines
-            transcriptionSucceeded = true
-            setStatusMessage(input.warning)
-        } catch {
-            setStatusMessage("Transcription: \(error.localizedDescription)")
-            fullText = TranscriptFormatter.failedPlaceholder
+        // Tracks run one after another: the analyzer is the bottleneck, and two at once
+        // would double peak memory for no wall-clock gain on long meetings.
+        let hints = TranscriptionService.contextualStrings(
+            meeting: session.meeting,
+            vocabulary: settingsStore.settings.vocabulary
+        )
+        var results: [TrackTranscription] = []
+        for track in input.tracks {
+            let result: Result<[TranscriptLine], Error>
+            do {
+                result = .success(try await transcriptionService.transcribe(audioURL: track.url, contextualStrings: hints))
+            } catch {
+                Self.log.error("Transcription failed for \(track.url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                result = .failure(error)
+            }
+            results.append(TrackTranscription(speaker: track.speaker, audioURL: track.url, result: result))
         }
+        await transcriptionService.releaseRetainedModels()
 
-        var didWriteTranscript = false
+        let combined = SpeakerMerge.combine(results)
+        let usable = !combined.lines.isEmpty
+        let fullText = usable
+            ? combined.lines.map(\.text).joined(separator: " ")
+            : (combined.firstError == nil ? "" : TranscriptFormatter.failedPlaceholder)
+
         var transcriptURL: URL?
         let document = transcriptFormatter.makeDocument(
             fallbackTitle: session.title,
@@ -253,7 +308,7 @@ final class MenuBarCoordinator {
             audioSource: input.audioSource,
             meeting: session.meeting,
             fullText: fullText,
-            lines: lines
+            lines: combined.lines
         )
         do {
             let url = try storageService.transcriptURL(
@@ -262,53 +317,45 @@ final class MenuBarCoordinator {
                 startTime: session.startTime
             )
             try storageService.writeTranscript(document.markdown, to: url)
-            didWriteTranscript = true
             transcriptURL = url
-            latestTranscriptURL = url
+            if usable { latestTranscriptURL = url }
         } catch {
             setStatusMessage("Save failed: \(error.localizedDescription)")
         }
 
-        // Keep the audio when there is no usable transcript; otherwise delete it.
-        if didWriteTranscript && transcriptionSucceeded && !TranscriptFormatter.isPlaceholder(fullText) {
-            let cleanupResult = storageService.deleteSession(files)
-            let message = Self.cleanupStatusMessage(
-                currentStatusMessage: statusMessage,
-                cleanupResult: cleanupResult
-            )
-            if message != statusMessage { setStatusMessage(message) }
-        } else {
-            let baseName = transcriptURL?.deletingPathExtension().lastPathComponent
-                ?? StorageService.baseName(title: session.title, startTime: session.startTime)
-            let retained = storageService.retainAudio(
-                input.audioURL,
-                baseName: baseName,
-                in: settingsStore.saveFolderURL
-            )
-            setStatusMessage(
-                Self.retentionStatusMessage(didWriteTranscript: didWriteTranscript, retainedAudioURL: retained),
-                isError: retained == nil
-            )
-            if retained != nil { storageService.deleteSession(files) }
-        }
-
-        Self.log.notice("Session finished: transcript=\(didWriteTranscript), usable=\(transcriptionSucceeded)")
+        let warning = [input.warning, combined.warning].compactMap { $0 }.joined(separator: " ")
+        closeSession(
+            session,
+            files: files,
+            transcriptURL: transcriptURL,
+            usableTranscribedTracks: usable
+                ? Set(input.tracks.map(\.url)).subtracting(combined.failedAudioURLs)
+                : nil,
+            warning: warning
+        )
+        Self.log.notice("Session finished: transcript=\(transcriptURL != nil), usable=\(usable)")
     }
 
-    /// Picks the audio to transcribe from whichever tracks are usable. Returns nil when the
+    /// Picks the tracks to transcribe from whichever are readable. Returns nil when the
     /// session cannot produce a transcript, after reporting why and keeping what exists.
+    /// Tracks left out here are kept by `finish` once the transcript is saved.
     private func prepareTranscriptionInput(
         _ session: RecordingSession,
         files: SessionFiles,
-        systemCaptureError: Error?
-    ) async -> TranscriptionInput? {
+        systemCaptureError: Error?,
+        microphoneWarning: String?
+    ) -> TranscriptionInput? {
         guard session.audioSource == .systemAudio else {
             guard files.hasAudio(at: files.primaryAudio) else {
-                setStatusMessage("No audio was captured.")
-                storageService.deleteSession(files)
+                let outcome = retainAllAudio(of: session, files: files)
+                setStatusMessage(Self.noTranscriptStatusMessage(didWriteTranscript: false, outcome: outcome))
                 return nil
             }
-            return TranscriptionInput(audioURL: files.primaryAudio, audioSource: .microphone, warning: nil)
+            return TranscriptionInput(
+                tracks: [TrackInput(url: files.primaryAudio, speaker: nil)],
+                audioSource: .microphone,
+                warning: microphoneWarning
+            )
         }
 
         let systemUsable = systemCaptureError == nil && files.hasAudio(at: files.primaryAudio)
@@ -317,76 +364,55 @@ final class MenuBarCoordinator {
 
         switch (systemUsable, microphoneUsable) {
         case (true, true):
-            do {
-                setStatusMessage("Combining meeting audio...", isError: false)
-                // A run that died mid-export leaves a partial file the exporter refuses to replace.
-                storageService.deleteFile(files.mixedAudio)
-                let mixed = try await audioMixingService.mix(
-                    systemAudioURL: files.primaryAudio,
-                    microphoneURL: files.microphoneAudio,
-                    outputURL: files.mixedAudio
-                )
-                return TranscriptionInput(audioURL: mixed, audioSource: .systemAudio, warning: nil)
-            } catch {
-                let kept = retainSourceAudio(of: session, files: files)
-                setStatusMessage("Could not combine meeting audio: \(error.localizedDescription)\(Self.retainedAudioSuffix(kept))")
-                return nil
-            }
+            return TranscriptionInput(
+                tracks: [
+                    TrackInput(url: files.primaryAudio, speaker: TranscriptLine.them),
+                    TrackInput(url: files.microphoneAudio, speaker: TranscriptLine.me)
+                ],
+                audioSource: .systemAudio,
+                warning: microphoneWarning
+            )
 
         case (false, true):
-            let baseName = StorageService.baseName(title: session.title, startTime: session.startTime)
-            let kept = files.hasAudio(at: files.primaryAudio)
-                ? storageService.retainAudio(files.primaryAudio, baseName: "\(baseName)-system", in: settingsStore.saveFolderURL)
-                : nil
+            let systemWarning = "System audio failed; transcript contains microphone audio only: \(systemFailure)"
             return TranscriptionInput(
-                audioURL: files.microphoneAudio,
+                tracks: [TrackInput(url: files.microphoneAudio, speaker: nil)],
                 audioSource: .microphone,
-                warning: "System audio failed; transcript contains microphone audio only: \(systemFailure)\(Self.retainedAudioSuffix(kept.map { [$0] } ?? []))"
+                warning: [systemWarning, microphoneWarning].compactMap { $0 }.joined(separator: " ")
             )
 
         case (true, false):
-            let kept = retainSourceAudio(of: session, files: files)
-            setStatusMessage("Meeting recording incomplete: no microphone audio was captured.\(Self.retainedAudioSuffix(kept))")
-            return nil
+            let micMissing = "Microphone audio was not captured; transcript contains system audio only."
+            return TranscriptionInput(
+                tracks: [TrackInput(url: files.primaryAudio, speaker: TranscriptLine.them)],
+                audioSource: .systemAudio,
+                warning: [micMissing, microphoneWarning].compactMap { $0 }.joined(separator: " ")
+            )
 
         case (false, false):
-            let kept = retainSourceAudio(of: session, files: files)
-            setStatusMessage("Meeting recording failed: \(systemFailure)\(Self.retainedAudioSuffix(kept))")
+            let outcome = retainAllAudio(of: session, files: files)
+            setStatusMessage("Meeting recording failed: \(systemFailure)\(Self.retainedAudioSuffix(outcome))")
             return nil
         }
     }
 
-    /// Moves a session's raw tracks to the save folder, then removes the session unless a
-    /// track failed to move: that audio stays put for the next launch.
-    private func retainSourceAudio(of session: RecordingSession, files: SessionFiles) -> [URL] {
-        let baseName = StorageService.baseName(title: session.title, startTime: session.startTime)
-        let tracks = session.audioSource == .systemAudio
-            ? [(files.primaryAudio, "\(baseName)-system"), (files.microphoneAudio, "\(baseName)-microphone")]
-            : [(files.primaryAudio, "\(baseName)-microphone")]
-        let audible = tracks.filter { files.hasAudio(at: $0.0) }
-        let kept = audible.compactMap { url, name in
-            storageService.retainAudio(url, baseName: name, in: settingsStore.saveFolderURL)
-        }
-        if kept.count == audible.count { storageService.deleteSession(files) }
-        return kept
-    }
-
-    private func resetSessionState() {
+    private func resetSessionState(setIdle: Bool = true) {
         activeSession = nil
         activeFiles = nil
-        state = .idle
+        healthTracker = nil
+        if setIdle { state = .idle }
     }
 
     func openRecordingsFolder() {
-        storageService.openFolder(settingsStore.saveFolderURL)
+        storageService.open(settingsStore.saveFolderURL)
     }
 
     func openLatestTranscript() {
         guard let latestTranscriptURL else { return }
-        storageService.openFile(latestTranscriptURL)
+        storageService.open(latestTranscriptURL)
     }
 
-    private func setStatusMessage(_ message: String?, isError: Bool = true) {
+    func setStatusMessage(_ message: String?, isError: Bool = true) {
         statusMessage = message
         statusMessageIsError = message == nil ? true : isError
     }
@@ -399,16 +425,32 @@ final class MenuBarCoordinator {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let session = activeSession, state == .recording else { break }
-                elapsedSeconds = Int(Date().timeIntervalSince(session.startTime))
-
-                if session.audioSource == .systemAudio {
-                    captureWarning = Self.silenceWarningMessage(
-                        elapsedSeconds: elapsedSeconds,
-                        hasAudibleSignal: systemAudioService.hasCapturedAudibleSignal()
-                    )
-                }
+                let now = Date()
+                elapsedSeconds = Int(now.timeIntervalSince(session.startTime))
+                updateCaptureHealth(for: session, now: now)
             }
         }
+    }
+
+    private func updateCaptureHealth(for session: RecordingSession, now: Date) {
+        guard var tracker = healthTracker else { return }
+        if tracker.shouldCheckDisk(now: now) {
+            tracker.recordDiskSpace(availableBytes: storageService.availableCapacity())
+        }
+        let isMeeting = session.audioSource == .systemAudio
+        let microphone = isMeeting ? meetingMicrophoneRecorder : recordingService
+        // Before the snapshot, so a successful restart never shows as a stopped microphone.
+        if let device = microphone.restartIfInterrupted() {
+            setStatusMessage(Self.microphoneSwitchedMessage(deviceName: device), isError: false)
+        }
+        let health = tracker.update(
+            now: now,
+            system: isMeeting ? systemAudioService.captureSnapshot() : nil,
+            microphone: microphone.captureSnapshot()
+        )
+        healthTracker = tracker
+        let warning = Self.captureWarningMessage(for: health)
+        if warning != captureWarning { captureWarning = warning }
     }
 
     private func stopElapsedTimer() {

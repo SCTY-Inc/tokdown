@@ -9,14 +9,6 @@ struct TranscriptFormatter {
     static let emptyPlaceholder = "(No transcript)"
     static let failedPlaceholder = "(Transcription failed)"
 
-    /// True when `text` carries no usable transcript: blank, or one of the placeholder
-    /// sentinels. Used to decide whether the source audio is worth keeping (task: retain
-    /// audio on empty transcript) rather than deleting it.
-    static func isPlaceholder(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == emptyPlaceholder || trimmed == failedPlaceholder
-    }
-
     private let timeZone: TimeZone
 
     init(timeZone: TimeZone = .current) {
@@ -118,40 +110,47 @@ struct TranscriptFormatter {
     }
 
     private func headingDateRange(startTime: Date, endTime: Date) -> String {
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = timeZone
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
-        timeFormatter.timeZone = timeZone
-        timeFormatter.dateFormat = "HH:mm"
-
-        return "\(dateFormatter.string(from: startTime)) \(timeFormatter.string(from: startTime))–\(timeFormatter.string(from: endTime))"
+        let dateStyle = Date.VerbatimFormatStyle(
+            format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)",
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: timeZone,
+            calendar: Calendar(identifier: .gregorian)
+        )
+        let timeStyle = Date.VerbatimFormatStyle(
+            format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: timeZone,
+            calendar: Calendar(identifier: .gregorian)
+        )
+        return "\(startTime.formatted(dateStyle)) \(startTime.formatted(timeStyle))–\(endTime.formatted(timeStyle))"
     }
 
+    /// Groups lines into ~5 s chunks. A speaker change always starts a new chunk, so one
+    /// chunk never mixes "Me" and "Them".
     private func collapseSegments(_ lines: [TranscriptLine]) -> String {
-        guard !lines.isEmpty else { return "" }
+        guard let first = lines.first else { return "" }
 
         var result: [String] = []
         var currentChunk: [String] = []
-        var chunkStart = lines[0].timestamp
+        var chunkStart = first.timestamp
+        var chunkSpeaker = first.speaker
+
+        func flush() {
+            guard !currentChunk.isEmpty else { return }
+            let label = chunkSpeaker.map { "\($0): " } ?? ""
+            result.append("[\(formatTimestamp(chunkStart))] \(label)\(currentChunk.joined(separator: " "))")
+            currentChunk = []
+        }
 
         for line in lines {
-            if line.timestamp - chunkStart > 5, !currentChunk.isEmpty {
-                let timestamp = formatTimestamp(chunkStart)
-                result.append("[\(timestamp)] \(currentChunk.joined(separator: " "))")
-                currentChunk = []
+            if line.timestamp - chunkStart > 5 || line.speaker != chunkSpeaker {
+                flush()
                 chunkStart = line.timestamp
+                chunkSpeaker = line.speaker
             }
             currentChunk.append(line.text)
         }
-
-        if !currentChunk.isEmpty {
-            let timestamp = formatTimestamp(chunkStart)
-            result.append("[\(timestamp)] \(currentChunk.joined(separator: " "))")
-        }
+        flush()
 
         return result.joined(separator: "\n\n")
     }
@@ -186,10 +185,7 @@ struct TranscriptFormatter {
     }
 
     private func iso8601String(from date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.string(from: date)
+        date.formatted(Date.ISO8601FormatStyle(timeZone: timeZone))
     }
 
     private func yamlScalar(key: String, value: String?) -> String? {
@@ -241,6 +237,9 @@ struct TranscriptFormatter {
         let escaped = value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
         return "\"\(escaped)\""
     }
 

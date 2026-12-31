@@ -7,7 +7,7 @@ enum FileCleanupResult: Equatable, Sendable {
 }
 
 final class StorageService {
-    private let fileManager: FileManager
+    let fileManager: FileManager
     private let sessionsDirectory: URL
 
     /// Application Support, not `$TMPDIR`: in-progress audio has to outlive a restart.
@@ -59,6 +59,14 @@ final class StorageService {
             .max()
     }
 
+    /// Free space for the sessions volume, as the system counts it for important data.
+    /// Nil when it cannot be read; callers then do not block recording.
+    func availableCapacity() -> Int64? {
+        try? fileManager.createDirectory(at: sessionsDirectory, withIntermediateDirectories: true)
+        let values = try? sessionsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+
     @discardableResult
     func deleteSession(_ files: SessionFiles) -> FileCleanupResult {
         deleteFile(files.folder)
@@ -67,7 +75,7 @@ final class StorageService {
     func transcriptURL(folderBase: URL, title: String, startTime: Date) throws -> URL {
         try fileManager.createDirectory(at: folderBase, withIntermediateDirectories: true)
 
-        let baseName = nextAvailableBaseName(folderBase: folderBase, title: title, startTime: startTime, extensions: ["md"])
+        let baseName = nextAvailableBaseName(folderBase: folderBase, title: title, startTime: startTime, ext: "md")
         return folderBase.appendingPathComponent("\(baseName).md")
     }
 
@@ -113,11 +121,7 @@ final class StorageService {
         }
     }
 
-    func openFolder(_ url: URL) {
-        NSWorkspace.shared.open(url)
-    }
-
-    func openFile(_ url: URL) {
+    func open(_ url: URL) {
         NSWorkspace.shared.open(url)
     }
 
@@ -129,27 +133,19 @@ final class StorageService {
         try? folder.setResourceValues(values)
     }
 
-    private func nextAvailableBaseName(folderBase: URL, title: String, startTime: Date, extensions: [String]) -> String {
+    private func nextAvailableBaseName(folderBase: URL, title: String, startTime: Date, ext: String) -> String {
         let root = Self.baseName(title: title, startTime: startTime)
-
-        if isAvailable(baseName: root, folderBase: folderBase, extensions: extensions) {
+        if !fileManager.fileExists(atPath: folderBase.appendingPathComponent("\(root).\(ext)").path) {
             return root
         }
 
         var suffix = 2
         while true {
             let candidate = "\(root)-\(suffix)"
-            if isAvailable(baseName: candidate, folderBase: folderBase, extensions: extensions) {
+            if !fileManager.fileExists(atPath: folderBase.appendingPathComponent("\(candidate).\(ext)").path) {
                 return candidate
             }
             suffix += 1
-        }
-    }
-
-    private func isAvailable(baseName: String, folderBase: URL, extensions: [String]) -> Bool {
-        extensions.allSatisfy { ext in
-            let url = folderBase.appendingPathComponent("\(baseName).\(ext)")
-            return !fileManager.fileExists(atPath: url.path)
         }
     }
 
@@ -159,11 +155,18 @@ final class StorageService {
     }
 
     private static func datePrefix(for date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm"
-        return formatter.string(from: date)
+        date.formatted(datePrefixStyle)
     }
+
+    /// `yyyy-MM-dd_HH-mm` in the current time zone, Gregorian with POSIX digits. Sendable,
+    /// so one shared value is safe from any isolation.
+    private static let datePrefixStyle =
+        Date.VerbatimFormatStyle(
+            format: "\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)_\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))-\(minute: .twoDigits)",
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: .autoupdatingCurrent,
+            calendar: Calendar(identifier: .gregorian)
+        )
 
     private static func sanitize(_ text: String) -> String {
         let invalid = CharacterSet(charactersIn: "/\\:<>*?\"|,\n")

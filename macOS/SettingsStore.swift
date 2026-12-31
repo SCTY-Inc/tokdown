@@ -15,8 +15,7 @@ final class SettingsStore {
     }
 
     static var defaultSettings: AppSettings {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let defaultFolder = docs.appendingPathComponent("Transcripts", isDirectory: true)
+        let defaultFolder = URL.documentsDirectory.appendingPathComponent("Transcripts", isDirectory: true)
         return AppSettings(saveFolderPath: defaultFolder.path)
     }
 
